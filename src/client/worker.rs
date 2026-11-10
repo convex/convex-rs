@@ -3,7 +3,10 @@ use std::{
     convert::Infallible,
     future::Future,
     pin::Pin,
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use convex_sync_types::{
@@ -191,6 +194,9 @@ async fn _worker_once<T: SyncProtocol>(
         Some(protocol_response) = protocol_response_receiver.recv() => {
             handle_protocol_response(base_client, watch_sender, protocol_response)?;
         }
+        _ = sleep_until(base_client.auth_refresh_at()) => {
+            base_client.refresh_auth().await;
+        }
         Some(client_request) = client_request_receiver.next() => {
             handle_client_request(
                 base_client,
@@ -273,6 +279,13 @@ async fn handle_client_request(
 fn publish(results: Option<QueryResults>, watch_sender: &mut broadcast::Sender<QueryResults>) {
     if let Some(results) = results {
         let _ = watch_sender.send(results);
+    }
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
     }
 }
 

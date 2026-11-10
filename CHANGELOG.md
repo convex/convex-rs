@@ -1,5 +1,9 @@
 # Unreleased
 
+- Like the JS client, the `set_auth_callback` callback is also called with
+  `force_refresh=true` 10 seconds before the JWT it returned expires, instead of
+  only on reconnect. `BaseConvexClient` users call
+  `BaseConvexClient::refresh_auth` at `BaseConvexClient::auth_refresh_at`.
 - Optimistic updates: `ConvexClient::mutation_with_optimistic_update` applies
   local changes to query results while a mutation is in flight and rolls them
   back once the server's results reflect the mutation, or when it fails. The
