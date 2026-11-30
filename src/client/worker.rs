@@ -6,6 +6,7 @@ use std::{
 
 use convex_sync_types::{
     backoff::Backoff,
+    ClientMessage,
     UdfPath,
 };
 use tokio::sync::{
@@ -245,18 +246,28 @@ async fn communicate<P: SyncProtocol>(
     watch_sender: &mut broadcast::Sender<QueryResults>,
     protocol: &mut P,
 ) -> Result<(), ReconnectProtocolReason> {
-    while let Some(modification) = base_client.pop_next_message() {
-        let mut send_future = protocol.send(modification);
-        loop {
-            tokio::select! {
-               _ = &mut send_future => break,
-               Some(protocol_response) = protocol_response_receiver.recv() => {
-                   handle_protocol_response(base_client, watch_sender, protocol_response)?;
-               }
-            }
+    loop {
+        // Handle responses that arrived during the last send, so after an
+        // error the remaining messages are resent after the reconnect rather
+        // than written to a failed connection.
+        while let Ok(protocol_response) = protocol_response_receiver.try_recv() {
+            handle_protocol_response(base_client, watch_sender, protocol_response)?;
+        }
+        let Some(modification) = base_client.pop_next_message() else {
+            return Ok(());
+        };
+        let request_id = match &modification {
+            ClientMessage::Mutation { request_id, .. }
+            | ClientMessage::Action { request_id, .. } => Some(*request_id),
+            _ => None,
+        };
+        // The send never waits on this worker, since responses are forwarded
+        // on an unbounded channel. A message whose send failed was dropped
+        // without being written.
+        if let (Ok(()), Some(request_id)) = (protocol.send(modification).await, request_id) {
+            base_client.mark_request_sent(request_id);
         }
     }
-    Ok(())
 }
 
 fn handle_protocol_response(
@@ -277,4 +288,172 @@ fn handle_protocol_response(
         ProtocolResponse::ReconnectStarted => {},
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use convex_sync_types::{
+        ClientMessage,
+        ServerMessage,
+    };
+    use tokio::sync::{
+        broadcast,
+        mpsc,
+        oneshot,
+    };
+    use url::Url;
+
+    use super::{
+        communicate,
+        handle_protocol_response,
+    };
+    use crate::{
+        base_client::BaseConvexClient,
+        sync::{
+            ProtocolResponse,
+            ReconnectRequest,
+            SyncProtocol,
+            WebSocketState,
+        },
+        FunctionResult,
+    };
+
+    /// A protocol whose sends forward `responses` and then finish with
+    /// `result`, like the WebSocket worker forwarding the server messages it
+    /// read before reaching the send.
+    struct TestProtocol {
+        response_sender: mpsc::UnboundedSender<ProtocolResponse>,
+        responses: Vec<ProtocolResponse>,
+        result: fn() -> anyhow::Result<()>,
+        sends: usize,
+    }
+
+    #[async_trait]
+    impl SyncProtocol for TestProtocol {
+        async fn open(
+            _ws_url: Url,
+            _on_response: mpsc::UnboundedSender<ProtocolResponse>,
+            _on_state_change: Option<mpsc::Sender<WebSocketState>>,
+            _client_id: &str,
+        ) -> anyhow::Result<Self> {
+            unimplemented!()
+        }
+
+        async fn send(&mut self, _message: ClientMessage) -> anyhow::Result<()> {
+            self.sends += 1;
+            for response in self.responses.drain(..) {
+                self.response_sender.send(response)?;
+            }
+            // Stay pending briefly, so code that handles responses during a
+            // send sees them before the send finishes.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            (self.result)()
+        }
+
+        async fn reconnect(&mut self, _request: ReconnectRequest) {}
+    }
+
+    fn auth_error() -> ProtocolResponse {
+        ProtocolResponse::ServerMessage(ServerMessage::AuthError {
+            error_message: "token expired".into(),
+            base_version: None,
+            auth_update_attempted: None,
+        })
+    }
+
+    /// Sends an action with `waiting` already received and `protocol`
+    /// forwarding `responses` during the send, handles every response, and
+    /// reconnects. Returns the action's result, whether `protocol.send` was
+    /// called, and how many actions the client queued after reconnecting.
+    async fn send_action(
+        waiting: Vec<ProtocolResponse>,
+        responses: Vec<ProtocolResponse>,
+        result: fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<(oneshot::Receiver<FunctionResult>, bool, usize)> {
+        let mut base_client = BaseConvexClient::new();
+        let result_receiver = base_client.action("email:send".parse()?, Default::default());
+        let (response_sender, mut response_receiver) = mpsc::unbounded_channel();
+        for response in waiting {
+            response_sender.send(response)?;
+        }
+        let mut protocol = TestProtocol {
+            response_sender,
+            responses,
+            result,
+            sends: 0,
+        };
+        let (mut watch_sender, _watch_receiver) = broadcast::channel(1);
+
+        let mut failed = communicate(
+            &mut base_client,
+            &mut response_receiver,
+            &mut watch_sender,
+            &mut protocol,
+        )
+        .await
+        .is_err();
+        while let Ok(response) = response_receiver.try_recv() {
+            failed |=
+                handle_protocol_response(&mut base_client, &mut watch_sender, response).is_err();
+        }
+        anyhow::ensure!(failed, "a response should fail");
+
+        base_client.resend_ongoing_queries_mutations().await;
+        let mut resent_actions = 0;
+        while let Some(message) = base_client.pop_next_message() {
+            if matches!(message, ClientMessage::Action { .. }) {
+                resent_actions += 1;
+            }
+        }
+        Ok((result_receiver, protocol.sends > 0, resent_actions))
+    }
+
+    #[tokio::test]
+    async fn test_action_queued_behind_an_error_is_resent() -> anyhow::Result<()> {
+        // An auth error arrived before the action was sent, so it isn't
+        // written to the failed connection.
+        let (mut result, sent, resent_actions) =
+            send_action(vec![auth_error()], vec![], || Ok(())).await?;
+        assert!(!sent);
+        assert!(result.try_recv().is_err());
+        assert_eq!(resent_actions, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_action_written_before_an_error_is_marked_sent() -> anyhow::Result<()> {
+        // The server sends an auth error and more messages while the action
+        // is being written.
+        let (mut result, _, resent_actions) = send_action(
+            vec![],
+            vec![
+                auth_error(),
+                ProtocolResponse::ServerMessage(ServerMessage::Ping),
+            ],
+            || Ok(()),
+        )
+        .await?;
+        // The action was written, so it fails rather than being resent.
+        assert_eq!(
+            result.try_recv()?,
+            FunctionResult::ErrorMessage("Connection lost while action was in flight".into())
+        );
+        assert_eq!(resent_actions, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_action_dropped_after_a_failure_is_resent() -> anyhow::Result<()> {
+        // After a failure, the WebSocket worker drops the action without
+        // writing it.
+        let (mut result, _, resent_actions) =
+            send_action(vec![], vec![ProtocolResponse::Failure], || {
+                anyhow::bail!("dropped")
+            })
+            .await?;
+        assert!(result.try_recv().is_err());
+        assert_eq!(resent_actions, 1);
+        Ok(())
+    }
 }

@@ -473,6 +473,14 @@ impl OptimisticQueryResults {
 /// [`pop_next_message`](Self::pop_next_message()) to resend requests to the
 /// Server to resubscribe to queries and perform ongoing mutations.
 ///
+/// After writing a popped mutation or action message to the WebSocket, or
+/// attempting to, call [`mark_request_sent`](Self::mark_request_sent()) with
+/// its request id before calling
+/// [`resend_ongoing_queries_mutations`](Self::resend_ongoing_queries_mutations()).
+/// Actions that weren't marked are resent after a reconnect, so an action
+/// that was written but not marked could run twice. If you can't tell whether
+/// a message reached the server, mark it.
+///
 /// #### [`pop_next_message`](Self::pop_next_message()) should be called after the following methods:
 /// - [`resend_ongoing_queries_mutations`](Self::resend_ongoing_queries_mutations())
 /// - [`subscribe`](Self::unsubscribe())
@@ -649,6 +657,20 @@ impl BaseConvexClient {
         self.outgoing_message_queue.pop_front()
     }
 
+    /// Record that the mutation or action with `request_id` was written to the
+    /// WebSocket.
+    ///
+    /// Call it after writing each popped mutation and action, including a
+    /// write that failed partway, since part of the message may have reached
+    /// the server. Skip it for a message dropped without being written.
+    ///
+    /// If the connection is lost, actions marked as sent fail so they aren't
+    /// retried, since a retry could run them twice. Mutations, and actions not
+    /// marked as sent, are retried.
+    pub fn mark_request_sent(&mut self, request_id: SessionRequestSeqNumber) {
+        self.request_manager.mark_sent(&RequestId::new(request_id));
+    }
+
     fn observe_timestamp(&mut self, ts: Timestamp) {
         if let Some(max_observed_timestamp) = self.max_observed_timestamp {
             self.max_observed_timestamp = Some(cmp::max(ts, max_observed_timestamp));
@@ -702,7 +724,9 @@ impl BaseConvexClient {
                 )?;
                 // A successful mutation may commit at a timestamp the client
                 // has already seen a transition for, since the server doesn't
-                // order responses before transitions.
+                // order responses before transitions. Usually the response
+                // arrives first, and this does nothing: the mutation completes
+                // when the transition at its timestamp arrives.
                 if !completed {
                     self.request_manager
                         .remove_and_notify_completed(self.remote_query_set.version.ts);
@@ -870,6 +894,44 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// A reconnect fails an action that was marked sent, since the server may
+    /// have run it, and resends an action that was popped but never marked.
+    #[tokio::test]
+    async fn test_reconnect_fails_sent_actions_and_resends_unsent_ones() {
+        // `BaseConvexClient` has no WebSocket of its own. Its caller pops each
+        // message, writes it to the WebSocket, and calls
+        // `resend_ongoing_queries_mutations` after reconnecting. This test
+        // plays the caller: popping a message stands in for handing it to the
+        // WebSocket.
+        let mut client = BaseConvexClient::new();
+        let mut sent = client.action("email:send".parse().unwrap(), BTreeMap::new());
+        let Some(ClientMessage::Action { request_id, .. }) = client.pop_next_message() else {
+            panic!("expected an action message");
+        };
+        client.mark_request_sent(request_id);
+        // This one is popped but its send fails, so it never reaches the
+        // server.
+        let mut unsent = client.action("email:send".parse().unwrap(), BTreeMap::new());
+        let Some(unsent_message @ ClientMessage::Action { .. }) = client.pop_next_message() else {
+            panic!("expected an action message");
+        };
+
+        // The connection drops and the caller reconnects.
+        client.resend_ongoing_queries_mutations().await;
+        assert_eq!(
+            sent.try_recv().unwrap(),
+            FunctionResult::ErrorMessage("Connection lost while action was in flight".into())
+        );
+        assert!(unsent.try_recv().is_err());
+        let mut resent = vec![];
+        while let Some(message) = client.pop_next_message() {
+            if matches!(message, ClientMessage::Action { .. }) {
+                resent.push(message);
+            }
+        }
+        assert_eq!(resent, vec![unsent_message]);
     }
 
     /// Reproduces the bug where repeated reconnection attempts accumulate
