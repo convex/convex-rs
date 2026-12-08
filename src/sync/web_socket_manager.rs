@@ -198,12 +198,17 @@ impl WebSocketWorker {
             let _ = worker.on_response.send(ProtocolResponse::Failure);
             tracing::debug!("Waiting for base client to acknowledge reconnect");
             loop {
-                let request = worker.internal_receiver.next().await;
+                let Some(request) = worker.internal_receiver.next().await else {
+                    // The `WebSocketManager` was dropped, which aborts this
+                    // task. The fused receiver now returns `None` without
+                    // yielding, so park here and let the abort land.
+                    return std::future::pending().await;
+                };
                 // TODO: There is a potential issue where we have multiple queued reconnect
                 // requests in which case max_observed_timestamp might be lower than actually
                 // observed. This is fine since it will never cause errors. Will can fix this
                 // when we restructure the wider protocol to be a single routine.
-                if let Some(WebSocketRequest::Reconnect(reconnect)) = request {
+                if let WebSocketRequest::Reconnect(reconnect) = request {
                     max_observed_timestamp = reconnect.max_observed_timestamp;
                     let _ = worker.on_response.send(ProtocolResponse::ReconnectStarted);
                     break;
@@ -369,5 +374,77 @@ impl WebSocketInternal {
             .send(message)
             .await
             .context("WebsocketClosedOnSend")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::TcpListener,
+        thread,
+        time::{
+            Duration,
+            Instant,
+        },
+    };
+
+    use tokio::sync::mpsc;
+    use url::Url;
+
+    use super::WebSocketWorker;
+    use crate::sync::ProtocolResponse;
+
+    /// Polls `done` until it is true or five seconds pass. It waits on the test
+    /// thread, since a task that never yields also stops the runtime's timers.
+    fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// If the `WebSocketManager` is dropped while the worker waits for the
+    /// base client to acknowledge a failed connect, the worker must still
+    /// yield, so that the abort in `WebSocketManager::drop` cancels it.
+    #[test]
+    fn test_worker_is_aborted_after_its_channel_closes() -> anyhow::Result<()> {
+        // A port that refuses connections, so the first connect fails.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let ws_url = Url::parse(&format!("ws://{}/api/sync", listener.local_addr()?))?;
+        drop(listener);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let (on_response, mut responses) = mpsc::unbounded_channel();
+        let (internal_sender, internal_receiver) = mpsc::unbounded_channel();
+        let worker = runtime.spawn(WebSocketWorker::run(
+            ws_url,
+            on_response,
+            None,
+            internal_receiver,
+            "test".to_string(),
+        ));
+        // The manager is gone before the base client acknowledges the failure.
+        drop(internal_sender);
+        let failed = wait_until(|| matches!(responses.try_recv(), Ok(ProtocolResponse::Failure)));
+        // Let the worker reach its wait for the reconnect acknowledgement.
+        thread::sleep(Duration::from_millis(100));
+        worker.abort();
+        let aborted = wait_until(|| worker.is_finished());
+        // Don't wait for the worker threads: one never stops if the worker spins.
+        runtime.shutdown_background();
+
+        assert!(failed, "the connect did not fail");
+        assert!(
+            aborted,
+            "the worker did not yield to the abort after its channel closed"
+        );
+        Ok(())
     }
 }
