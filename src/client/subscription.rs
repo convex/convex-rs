@@ -57,6 +57,12 @@ pub struct QuerySubscription {
     /// Whether the [`Stream`]<[`FunctionResult`]> has yet to yield the result
     /// the subscription started with.
     pub(super) yield_initial: bool,
+    /// The server timestamp of `current`, if it was restored from the query
+    /// cache.
+    pub(super) current_cached_server_ts: Option<u64>,
+    /// `current_cached_server_ts` as of the result the
+    /// [`Stream`]<[`FunctionResult`]> last yielded, or will yield first.
+    pub(super) yielded_cached_server_ts: Option<u64>,
 }
 impl QuerySubscription {
     /// Returns an identifier for this subscription based on its query and args.
@@ -73,6 +79,13 @@ impl QuerySubscription {
     /// time the state changes: [`QueryState::Loading`] when the query loses
     /// its result, and [`QueryState::Result`] for each result that differs
     /// from the one before.
+    ///
+    /// With a query cache, a result restored from the cache is a different
+    /// state than the same result sent by the server, so the stream yields
+    /// again when the server confirms a cached result, and yields
+    /// [`QueryState::Loading`] when a cached result is deleted, as when
+    /// someone else signs in. [`QueryStateStream::is_cached`] tells the two
+    /// apart.
     ///
     /// ```no_run
     /// # use convex::{ConvexClient, QueryState};
@@ -110,12 +123,36 @@ impl QuerySubscription {
                 task::Poll::Ready(Some(Err(BroadcastStreamRecvError::Lagged(_amt)))) => continue,
                 task::Poll::Ready(Some(Ok(map))) => {
                     self.current = map.get(&self.subscriber_id).cloned();
+                    self.current_cached_server_ts = map.cached_server_ts(&self.subscriber_id);
                     task::Poll::Ready(Some(()))
                 },
                 task::Poll::Ready(None) => task::Poll::Ready(None),
                 task::Poll::Pending => task::Poll::Pending,
             };
         }
+    }
+
+    /// Whether the result this subscription last yielded, or will yield
+    /// first, was restored from the query cache, so the server hasn't
+    /// confirmed it in this run yet and it may be outdated. The subscription
+    /// yields the server's result, even if it's the same, once the server
+    /// sends it.
+    ///
+    /// This stays `true` if the cached result is deleted, as when someone
+    /// else signs in, since the subscription then yields nothing until the
+    /// server sends a result. To be told that the result is gone, use
+    /// [`states`](Self::states()).
+    ///
+    /// Always `false` without a query cache.
+    pub fn is_cached(&self) -> bool {
+        self.yielded_cached_server_ts.is_some()
+    }
+
+    /// If the result this subscription last yielded, or will yield first,
+    /// was restored from the query cache, the server timestamp, in
+    /// nanoseconds since the Unix epoch, at which the server last sent it.
+    pub fn cached_server_ts(&self) -> Option<u64> {
+        self.yielded_cached_server_ts
     }
 }
 impl std::fmt::Debug for QuerySubscription {
@@ -150,6 +187,7 @@ impl Stream for QuerySubscription {
     ) -> task::Poll<Option<Self::Item>> {
         if std::mem::take(&mut self.yield_initial) {
             if let Some(initial) = self.current.clone() {
+                self.yielded_cached_server_ts = self.current_cached_server_ts;
                 return task::Poll::Ready(Some(initial));
             }
         }
@@ -158,6 +196,7 @@ impl Stream for QuerySubscription {
                 Some(()) => {
                     // While the query has no result, keep polling.
                     if let Some(value) = self.current.clone() {
+                        self.yielded_cached_server_ts = self.current_cached_server_ts;
                         return task::Poll::Ready(Some(value));
                     }
                 },
@@ -184,14 +223,16 @@ pub enum QueryState {
 ///
 /// It yields the query's state when first polled and then each change of it,
 /// including from a result back to [`QueryState::Loading`]. It never yields
-/// the same state twice in a row.
+/// the same state twice in a row, where a result restored from the query
+/// cache and the same result sent by the server count as different states.
 ///
 /// Like [`QuerySubscription`], it keeps the query subscribed until dropped.
 #[derive(Debug)]
 pub struct QueryStateStream {
     subscription: QuerySubscription,
-    /// The state this stream last yielded, or `None` before the first.
-    last_yielded: Option<QueryState>,
+    /// The state this stream last yielded, with the server timestamp of a
+    /// result restored from the query cache, or `None` before the first.
+    last_yielded: Option<(QueryState, Option<u64>)>,
 }
 impl QueryStateStream {
     /// Returns an identifier for this subscription based on its query and
@@ -207,11 +248,32 @@ impl QueryStateStream {
             Some(result) => QueryState::Result(result.clone()),
             None => QueryState::Loading,
         };
+        let state = (state, self.subscription.current_cached_server_ts);
         if self.last_yielded.as_ref() == Some(&state) {
             return None;
         }
         self.last_yielded = Some(state.clone());
-        Some(state)
+        Some(state.0)
+    }
+
+    /// Whether the state this stream last yielded is a result restored from
+    /// the query cache, which the server hasn't confirmed in this run yet and
+    /// which may be outdated. Before the first state is yielded, this is
+    /// about the state the stream will yield first.
+    ///
+    /// Always `false` without a query cache.
+    pub fn is_cached(&self) -> bool {
+        self.cached_server_ts().is_some()
+    }
+
+    /// If the state this stream last yielded, or will yield first, is a
+    /// result restored from the query cache, the server timestamp, in
+    /// nanoseconds since the Unix epoch, at which the server last sent it.
+    pub fn cached_server_ts(&self) -> Option<u64> {
+        match &self.last_yielded {
+            Some((_, cached_server_ts)) => *cached_server_ts,
+            None => self.subscription.current_cached_server_ts,
+        }
     }
 }
 impl Stream for QueryStateStream {

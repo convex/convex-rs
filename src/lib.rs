@@ -42,13 +42,18 @@
 #![warn(rustdoc::missing_crate_level_docs)]
 
 mod value;
+#[cfg(any(test, feature = "testing"))]
+pub use value::export::roundtrip::ExportContext;
 pub use value::{
     ConvexError,
     Value,
 };
 
 mod client;
+#[cfg(feature = "sqlite")]
+pub use client::query_cache::SqliteQueryCacheStorage;
 pub use client::{
+    query_cache::QueryCacheStorage,
     subscription::{
         QuerySetSubscription,
         QueryState,
@@ -58,6 +63,8 @@ pub use client::{
     ConvexClient,
     ConvexClientBuilder,
 };
+#[cfg(any(test, feature = "testing"))]
+pub use sync::testing;
 pub use sync::WebSocketState;
 
 pub mod base_client;
@@ -71,6 +78,7 @@ pub use base_client::{
     QueryResults,
     StartedMutation,
     SubscriberId,
+    DEFAULT_QUERY_CACHE_MAX_BYTES,
 };
 pub use convex_sync_types::AuthenticationToken;
 
