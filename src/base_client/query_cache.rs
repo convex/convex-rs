@@ -338,6 +338,7 @@ fn owner(token: &AuthenticationToken) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use maplit::btreemap;
+    use proptest::prelude::*;
 
     use super::*;
 
@@ -582,5 +583,363 @@ mod tests {
         cache.set_token(&user_token("alice"), true);
         let saved = cache.snapshot().expect("the owner changed");
         assert!(String::from_utf8(saved).unwrap().contains("alice"));
+    }
+
+    #[test]
+    fn test_failed_refresh_preserves_the_rejected_owners_saved_results() {
+        let alice = user_token("alice");
+        let mut cache = new_cache();
+        cache.set_token(&alice, true);
+        record(&mut cache, 1, 1.0, 1);
+        let saved = cache.snapshot().unwrap();
+
+        let mut restored =
+            QueryCache::new(DEPLOYMENT_URL, DEFAULT_QUERY_CACHE_MAX_BYTES, Some(&saved));
+        restored.set_token(&alice, true);
+        restored.reject_token(&alice);
+
+        // An offline refresh has not signed Alice out, so it must neither
+        // change the owner nor save a deletion. The rejected value stays hidden
+        // until the server accepts a token.
+        assert!(!restored.set_token(&AuthenticationToken::None, false));
+        assert_eq!(restored.owner, owner(&alice));
+        assert!(restored.queries.contains_key(&token(1)));
+        assert!(restored.is_restored_value_hidden(&token(1)));
+        assert_eq!(restored.snapshot(), None);
+
+        // Fetching the same rejected token does not make new server results
+        // safe to record.
+        assert!(!restored.set_token(&alice, true));
+        record(&mut restored, 2, 2.0, 2);
+        assert!(!restored.queries.contains_key(&token(2)));
+        restored.accept_token(&alice);
+        assert_eq!(
+            restored.restored_value(&token(1)),
+            Some((&Value::from(1.0), 1))
+        );
+    }
+
+    #[test]
+    fn test_new_owner_after_rejection_replaces_the_cache_and_can_record() {
+        let alice = user_token("alice");
+        let bob = user_token("bob");
+        let mut cache = new_cache();
+        cache.set_token(&alice, true);
+        record(&mut cache, 1, 1.0, 1);
+        cache.reject_token(&alice);
+
+        assert!(cache.set_token(&bob, true));
+        assert_eq!(cache.owner, owner(&bob));
+        assert_eq!(cache.rejected_token, None);
+        assert!(cache.queries.is_empty());
+        record(&mut cache, 2, 2.0, 2);
+
+        let saved = cache.snapshot().expect("Bob's cache changed");
+        let restored = QueryCache::new(DEPLOYMENT_URL, DEFAULT_QUERY_CACHE_MAX_BYTES, Some(&saved));
+        assert_eq!(restored.owner, owner(&bob));
+        assert_eq!(restored.restored_value(&token(1)), None);
+        assert_eq!(
+            restored.restored_value(&token(2)),
+            Some((&Value::from(2.0), 2))
+        );
+    }
+
+    fn trim_case() -> impl Strategy<Value = (usize, usize, usize)> {
+        (1usize..8, 0usize..64)
+            .prop_flat_map(|(count, value_len)| (Just(count), 1usize..count + 1, Just(value_len)))
+    }
+
+    /// Exercises serialization and restart plumbing under arbitrary state
+    /// transitions. The auth policy itself is also asserted directly above,
+    /// rather than relying only on this model's transition logic as its oracle.
+    #[derive(Clone, Debug)]
+    enum CacheOp {
+        SignIn(u8),
+        SignOut,
+        InitialFetchFailed,
+        RefreshFailed,
+        Record {
+            query: i64,
+            value: i64,
+            server_ts: u64,
+        },
+        Remove(i64),
+        RejectToken,
+        AcceptToken,
+        Save,
+        Restart,
+    }
+
+    fn cache_op() -> impl Strategy<Value = CacheOp> {
+        prop_oneof![
+            2 => (0u8..4).prop_map(CacheOp::SignIn),
+            1 => Just(CacheOp::SignOut),
+            1 => Just(CacheOp::InitialFetchFailed),
+            1 => Just(CacheOp::RefreshFailed),
+            5 => (0i64..4, any::<i64>(), 0u64..20).prop_map(
+                |(query, value, server_ts)| CacheOp::Record {
+                    query,
+                    value,
+                    server_ts,
+                }
+            ),
+            2 => (0i64..4).prop_map(CacheOp::Remove),
+            1 => Just(CacheOp::RejectToken),
+            1 => Just(CacheOp::AcceptToken),
+            2 => Just(CacheOp::Save),
+            1 => Just(CacheOp::Restart),
+        ]
+    }
+
+    fn model_token(user: u8) -> AuthenticationToken {
+        match user {
+            0 => AuthenticationToken::None,
+            1 => user_token("alice"),
+            2 => user_token("bob"),
+            3 => AuthenticationToken::User("opaque".into()),
+            _ => unreachable!(),
+        }
+    }
+
+    struct CacheModel {
+        owner: Option<String>,
+        token: AuthenticationToken,
+        recording: bool,
+        rejected_token: Option<AuthenticationToken>,
+        queries: BTreeMap<i64, (Value, u64)>,
+        restored: BTreeSet<i64>,
+        changed: bool,
+        saved: Option<Vec<u8>>,
+        saved_owner: Option<Option<String>>,
+        saved_queries: BTreeMap<i64, (Value, u64)>,
+    }
+
+    impl CacheModel {
+        fn new() -> Self {
+            Self {
+                owner: owner(&AuthenticationToken::None),
+                token: AuthenticationToken::None,
+                recording: true,
+                rejected_token: None,
+                queries: BTreeMap::new(),
+                restored: BTreeSet::new(),
+                changed: false,
+                saved: None,
+                saved_owner: None,
+                saved_queries: BTreeMap::new(),
+            }
+        }
+
+        fn set_token(&mut self, token: AuthenticationToken, signed_in: bool) {
+            let token_owner = owner(&token);
+            if signed_in && token_owner != self.owner {
+                self.owner = token_owner.clone();
+                self.queries.clear();
+                self.restored.clear();
+                self.changed = true;
+            }
+            if signed_in && self.rejected_token.as_ref() != Some(&token) {
+                self.rejected_token = None;
+            }
+            self.recording =
+                self.rejected_token.is_none() && self.owner.is_some() && token_owner == self.owner;
+            self.token = token;
+        }
+
+        fn record(&mut self, query: i64, value: i64, server_ts: u64) {
+            self.restored.remove(&query);
+            if self.recording {
+                self.queries
+                    .insert(query, (Value::Float64(value as f64), server_ts));
+                self.changed = true;
+            }
+        }
+
+        fn remove(&mut self, query: i64) {
+            self.restored.remove(&query);
+            if self.recording && self.queries.remove(&query).is_some() {
+                self.changed = true;
+            }
+        }
+
+        fn save(&mut self, cache: &mut QueryCache) {
+            let snapshot = cache.snapshot();
+            assert_eq!(snapshot.is_some(), self.changed);
+            let Some(snapshot) = snapshot else {
+                return;
+            };
+            let (snapshot_owner, snapshot_queries) = snapshot_state(&snapshot);
+            assert_eq!(snapshot_owner, self.owner);
+            assert_eq!(snapshot_queries, self.queries);
+            self.saved = Some(snapshot);
+            self.saved_owner = Some(self.owner.clone());
+            self.saved_queries = self.queries.clone();
+            self.changed = false;
+        }
+
+        fn restart(&mut self, cache: &mut QueryCache) {
+            self.save(cache);
+            *cache = QueryCache::new(
+                DEPLOYMENT_URL,
+                DEFAULT_QUERY_CACHE_MAX_BYTES,
+                self.saved.as_deref(),
+            );
+            self.owner = self
+                .saved_owner
+                .clone()
+                .unwrap_or_else(|| owner(&AuthenticationToken::None));
+            self.queries = self.saved_queries.clone();
+            self.restored = self.queries.keys().copied().collect();
+            self.rejected_token = None;
+            self.token = AuthenticationToken::None;
+            self.recording = self.owner == owner(&AuthenticationToken::None);
+            self.changed = false;
+        }
+
+        fn apply(&mut self, cache: &mut QueryCache, op: CacheOp) {
+            match op {
+                CacheOp::SignIn(user) => {
+                    let token = model_token(user);
+                    cache.set_token(&token, true);
+                    self.set_token(token, true);
+                },
+                CacheOp::SignOut => {
+                    cache.set_token(&AuthenticationToken::None, true);
+                    self.set_token(AuthenticationToken::None, true);
+                },
+                CacheOp::InitialFetchFailed => {
+                    cache.set_token(&AuthenticationToken::None, false);
+                    self.set_token(AuthenticationToken::None, false);
+                },
+                CacheOp::RefreshFailed => {
+                    cache.set_token(&self.token, false);
+                    self.set_token(self.token.clone(), false);
+                },
+                CacheOp::Record {
+                    query,
+                    value,
+                    server_ts,
+                } => {
+                    record_value(cache, query, Value::Float64(value as f64), server_ts);
+                    self.record(query, value, server_ts);
+                },
+                CacheOp::Remove(query) => {
+                    cache.remove(&token(query));
+                    self.remove(query);
+                },
+                CacheOp::RejectToken => {
+                    cache.reject_token(&self.token);
+                    if !matches!(self.token, AuthenticationToken::None) {
+                        self.rejected_token = Some(self.token.clone());
+                        self.recording = false;
+                    }
+                },
+                CacheOp::AcceptToken => {
+                    cache.accept_token(&self.token);
+                    if self.rejected_token.take().is_some() {
+                        self.set_token(self.token.clone(), false);
+                    }
+                },
+                CacheOp::Save => self.save(cache),
+                CacheOp::Restart => self.restart(cache),
+            }
+            self.assert_matches(cache);
+        }
+
+        fn assert_matches(&self, cache: &QueryCache) {
+            assert_eq!(cache.owner, self.owner);
+            assert_eq!(cache.recording, self.recording);
+            assert_eq!(cache.rejected_token, self.rejected_token);
+            for query in 0..4 {
+                let actual = cache
+                    .queries
+                    .get(&token(query))
+                    .map(|cached| (cached.value.clone(), cached.server_ts));
+                assert_eq!(actual, self.queries.get(&query).cloned());
+                assert_eq!(
+                    cache.restored.contains(&token(query)),
+                    self.restored.contains(&query)
+                );
+                assert_eq!(
+                    cache.is_restored_value_hidden(&token(query)),
+                    self.rejected_token.is_some() && self.restored.contains(&query)
+                );
+            }
+        }
+    }
+
+    fn snapshot_state(snapshot: &[u8]) -> (Option<String>, BTreeMap<i64, (Value, u64)>) {
+        let snapshot: JsonValue = serde_json::from_slice(snapshot).unwrap();
+        let owner = snapshot["owner"].as_str().map(str::to_owned);
+        let queries = snapshot["queries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|query| {
+                let Value::Object(args) = Value::try_from(query["args"].clone()).unwrap() else {
+                    panic!("args aren't an object");
+                };
+                let Some(Value::Int64(i)) = args.get("i") else {
+                    panic!("missing i");
+                };
+                (
+                    *i,
+                    (
+                        Value::try_from(query["value"].clone()).unwrap(),
+                        query["serverTs"].as_u64().unwrap(),
+                    ),
+                )
+            })
+            .collect();
+        (owner, queries)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 500, ..ProptestConfig::default() })]
+
+        #[test]
+        fn model_query_cache_snapshot_and_restart_plumbing(
+            ops in proptest::collection::vec(cache_op(), 1..80),
+        ) {
+            let mut cache = new_cache();
+            let mut model = CacheModel::new();
+            for op in ops {
+                model.apply(&mut cache, op);
+            }
+        }
+
+        #[test]
+        fn snapshot_trims_to_the_newest_values_across_limits(
+            (count, keep, value_len) in trim_case(),
+        ) {
+            let value = Value::String("x".repeat(value_len));
+            let first_kept = count - keep;
+
+            // All generated entries have equal-sized one-digit arguments and timestamps, so a
+            // snapshot containing the newest `keep` entries gives an independent byte limit.
+            let mut expected_cache = new_cache();
+            for i in first_kept..count {
+                record_value(&mut expected_cache, i as i64, value.clone(), i as u64 + 1);
+            }
+            // The cache accounts for a comma before the first query.
+            let max_bytes = expected_cache.snapshot().unwrap().len() + 1;
+
+            let mut cache = new_cache();
+            for i in 0..count {
+                record_value(&mut cache, i as i64, value.clone(), i as u64 + 1);
+            }
+            cache.max_bytes = max_bytes;
+            let saved = cache.snapshot().unwrap();
+            prop_assert!(saved.len() <= max_bytes);
+
+            let restored = QueryCache::new(DEPLOYMENT_URL, max_bytes, Some(&saved));
+            for i in 0..count {
+                let actual = restored
+                    .restored_value(&token(i as i64))
+                    .map(|(value, server_ts)| (value.clone(), server_ts));
+                let expected = (i >= first_kept).then(|| (value.clone(), i as u64 + 1));
+                prop_assert_eq!(actual, expected);
+            }
+        }
     }
 }
