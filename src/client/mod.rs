@@ -36,6 +36,10 @@ use crate::{
         QueryResults,
     },
     client::{
+        query_cache::{
+            QueryCacheSaver,
+            QueryCacheStorage,
+        },
         subscription::{
             QuerySetSubscription,
             QuerySubscription,
@@ -57,6 +61,9 @@ use crate::{
     FunctionResult,
 };
 
+pub(crate) mod query_cache;
+#[cfg(test)]
+mod server_tests;
 pub mod subscription;
 mod worker;
 
@@ -94,6 +101,9 @@ pub struct ConvexClient {
     listen_handle: Option<Arc<JoinHandle<Infallible>>>,
     request_sender: mpsc::UnboundedSender<ClientRequest>,
     watch_receiver: broadcast::Receiver<QueryResults>,
+    /// Set when [`ConvexClientBuilder::with_query_cache`] turned the query
+    /// cache on.
+    query_cache_saver: Option<QueryCacheSaver>,
 }
 
 /// Clone the [`ConvexClient`], sharing the connection and outstanding
@@ -104,6 +114,7 @@ impl Clone for ConvexClient {
             listen_handle: self.listen_handle.clone(),
             request_sender: self.request_sender.clone(),
             watch_receiver: self.watch_receiver.resubscribe(),
+            query_cache_saver: self.query_cache_saver.clone(),
         }
     }
 }
@@ -142,7 +153,8 @@ impl ConvexClient {
         let client_id = builder
             .client_id
             .unwrap_or_else(|| format!("rust-{}", VERSION.unwrap_or("unknown")));
-        let ws_url = deployment_to_ws_url(builder.deployment_url.as_str().try_into()?)?;
+        let deployment_url: Url = builder.deployment_url.as_str().try_into()?;
+        let ws_url = deployment_to_ws_url(deployment_url.clone())?;
 
         // Channels for the `listen` background thread
         let (response_sender, response_receiver) = mpsc::unbounded_channel();
@@ -151,7 +163,19 @@ impl ConvexClient {
         // Listener for when each transaction completes
         let (watch_sender, watch_receiver) = broadcast::channel(1);
 
-        let base_client = BaseConvexClient::new();
+        let (base_client, query_cache_saver) = match builder.query_cache {
+            Some((storage, max_bytes)) => {
+                let (base_client, saver) = query_cache::client_with_cache(
+                    deployment_url.as_str(),
+                    max_bytes,
+                    storage,
+                    request_sender.clone(),
+                )
+                .await;
+                (base_client, Some(saver))
+            },
+            None => (BaseConvexClient::new(), None),
+        };
 
         let protocol = WebSocketManager::open(
             ws_url,
@@ -172,6 +196,7 @@ impl ConvexClient {
             listen_handle: Some(Arc::new(listen_handle)),
             request_sender,
             watch_receiver,
+            query_cache_saver,
         };
         Ok(client)
     }
@@ -220,10 +245,10 @@ impl ConvexClient {
     ///
     /// Returns a [`FunctionResult`] representing the result of the query.
     ///
-    /// This method is syntactic sugar for waiting for a single result on
-    /// a subscription.
-    /// It is equivalent to `client.subscribe(name,
-    /// args).await?.next().unwrap()`
+    /// This method is syntactic sugar for waiting for the server's first
+    /// result on a subscription. It skips a result restored from the
+    /// [query cache](ConvexClientBuilder::with_query_cache), which may be
+    /// outdated.
     ///
     /// ```no_run
     /// # use convex::ConvexClient;
@@ -240,12 +265,16 @@ impl ConvexClient {
         name: &str,
         args: BTreeMap<String, Value>,
     ) -> anyhow::Result<FunctionResult> {
-        Ok(self
-            .subscribe(name, args)
-            .await?
-            .next()
-            .await
-            .expect("INTERNAL BUG: Convex Client dropped prematurely."))
+        let mut subscription = self.subscribe(name, args).await?;
+        loop {
+            let result = subscription
+                .next()
+                .await
+                .expect("INTERNAL BUG: Convex Client dropped prematurely.");
+            if !subscription.is_cached() {
+                return Ok(result);
+            }
+        }
     }
 
     /// Perform a mutation `name` with `args` and return a future
@@ -300,6 +329,11 @@ impl ConvexClient {
     /// its clones stop working. The update runs on the client's
     /// background task, so it must be fast, must not block, and must not call
     /// back into the client. See [`OptimisticUpdate`](crate::OptimisticUpdate).
+    ///
+    /// With a [query cache](ConvexClientBuilder::with_query_cache), an update
+    /// sees a query as loading until the server has sent its result, even
+    /// while subscriptions show a cached one. It runs again on the server's
+    /// result, and only then do its changes to that query show.
     ///
     /// An update can set a query to loading with
     /// [`set_query(…, None)`](OptimisticLocalStore::set_query). A
@@ -438,6 +472,10 @@ impl ConvexClient {
     /// Internally this wraps the static token in a trivial callback and the
     /// same token is re-sent on websocket reconnect.
     ///
+    /// With a [query cache](ConvexClientBuilder::with_query_cache), this
+    /// returns after the previous user's cached results have been deleted
+    /// from storage, if this call changes the user.
+    ///
     /// <div class="warning">
     ///
     /// Prefer [`ConvexClient::set_auth_callback``] - it will allow fetching a
@@ -454,9 +492,7 @@ impl ConvexClient {
                     as Pin<Box<dyn Future<Output = anyhow::Result<AuthenticationToken>> + Send>>
             }) as AuthTokenFetcher
         });
-        self.request_sender
-            .send(ClientRequest::Authenticate(fetcher))
-            .expect("INTERNAL BUG: Worker has gone away");
+        self.authenticate_and_save_query_cache(fetcher).await;
     }
 
     /// Set an auth token fetcher callback for use when calling Convex
@@ -466,11 +502,32 @@ impl ConvexClient {
     /// again on every websocket reconnect (with `force_refresh=true`),
     /// allowing dynamic token refresh.
     ///
-    /// Pass `None` to clear the callback and log out.
+    /// This returns without waiting for the callback. Requests made while it
+    /// fetches the first token are answered right away and sent after the
+    /// token, so they run as the new user. If another call changes auth
+    /// before the token arrives, the mutations and actions made in between
+    /// fail with "Authentication changed before the request completed".
+    ///
+    /// While the callback fetches the first token, the client sends nothing
+    /// and reads no messages from the server: subscriptions don't update,
+    /// results of mutations and actions already in flight wait, and a lost
+    /// connection is only acted on once the fetch ends. A callback that can
+    /// take long should apply its own timeout.
+    ///
+    /// Pass `None` to clear the callback and log out. With a
+    /// [query cache](ConvexClientBuilder::with_query_cache), passing `None`
+    /// returns after the user's cached results have been deleted from
+    /// storage. A callback's sign-in deletes the previous user's cached
+    /// results only when its first token arrives; to delete them before
+    /// that, sign out first.
     pub async fn set_auth_callback(&mut self, fetcher: Option<AuthTokenFetcher>) {
-        self.request_sender
-            .send(ClientRequest::Authenticate(fetcher))
-            .expect("INTERNAL BUG: Worker has gone away");
+        match fetcher {
+            Some(fetcher) => self
+                .request_sender
+                .send(ClientRequest::Authenticate(Some(fetcher), None))
+                .expect("INTERNAL BUG: Worker has gone away"),
+            None => self.authenticate_and_save_query_cache(None).await,
+        }
     }
 
     /// Set admin auth for use when calling Convex functions as a deployment
@@ -490,9 +547,26 @@ impl ConvexClient {
             let acting_as = acting_as.clone();
             Box::pin(async move { Ok(AuthenticationToken::Admin(deploy_key, acting_as)) })
         });
+        self.authenticate_and_save_query_cache(Some(fetcher)).await;
+    }
+
+    /// Sends `fetcher` to the worker as the client's auth. With a query
+    /// cache, waits until `handle_client_request` in `worker.rs` has applied
+    /// it and `QueryCacheSaver::save` has returned, so a deletion of the
+    /// previous user's cached results has reached storage, or one save of it
+    /// has failed. For fetchers that return a token without waiting, since
+    /// the worker applies the change once the fetcher returns.
+    async fn authenticate_and_save_query_cache(&mut self, fetcher: Option<AuthTokenFetcher>) {
+        let (applied_sender, applied) = oneshot::channel();
+        let applied_sender = self.query_cache_saver.is_some().then_some(applied_sender);
         self.request_sender
-            .send(ClientRequest::Authenticate(Some(fetcher)))
+            .send(ClientRequest::Authenticate(fetcher, applied_sender))
             .expect("INTERNAL BUG: Worker has gone away");
+        if let Some(query_cache_saver) = &self.query_cache_saver {
+            if applied.await.is_ok() {
+                query_cache_saver.save().await;
+            }
+        }
     }
 }
 
@@ -514,6 +588,7 @@ pub struct ConvexClientBuilder {
     deployment_url: String,
     client_id: Option<String>,
     on_state_change: Option<mpsc::Sender<WebSocketState>>,
+    query_cache: Option<(Arc<dyn QueryCacheStorage>, usize)>,
 }
 
 impl ConvexClientBuilder {
@@ -523,7 +598,70 @@ impl ConvexClientBuilder {
             deployment_url: deployment_url.to_string(),
             client_id: None,
             on_state_change: None,
+            query_cache: None,
         }
+    }
+
+    /// Keep the latest server result of each query in `storage`, so
+    /// subscriptions in a later run show it until the server sends a fresh
+    /// one, including while offline. The cache keeps the newest results that
+    /// fit in `max_bytes`, e.g.
+    /// [`DEFAULT_QUERY_CACHE_MAX_BYTES`](crate::DEFAULT_QUERY_CACHE_MAX_BYTES),
+    /// and saves at most every 500ms. A save that fails is retried, less
+    /// often while it keeps failing.
+    ///
+    /// When the user changes, the client saves right away to delete the
+    /// previous user's results from storage.
+    /// [`set_auth`](ConvexClient::set_auth) and
+    /// [`set_auth_callback(None)`](ConvexClient::set_auth_callback) return
+    /// after one call to [`QueryCacheStorage::save`] with the deletion, so
+    /// once they return the results are gone from storage unless that save
+    /// failed. Await them before dropping the last [`ConvexClient`] or
+    /// exiting: dropping it stops the client, and a deletion that hasn't
+    /// been saved by then, including the retry of a failed save, is lost.
+    /// A sign-in with
+    /// [`set_auth_callback(Some(..))`](ConvexClient::set_auth_callback)
+    /// changes the user when the callback returns its first token, after the
+    /// call has returned.
+    ///
+    /// The cache holds one user's results. At launch, subscriptions show the
+    /// results of the user signed in last, until the app signs out or in as
+    /// someone else, which deletes them. If the server rejects the user's
+    /// token, e.g. because it expired, the cached results are hidden until
+    /// the auth callback returns a token for the reconnect, and deleted only
+    /// if that token is someone else's. Users are identified by their JWT's
+    /// issuer and subject. Results for a token without them aren't cached.
+    /// A new token for the same user with other claims, such as another
+    /// organization, keeps the results cached under the old claims.
+    ///
+    /// Cached results can be outdated, and results cached for different
+    /// queries can come from different times.
+    /// [`QuerySubscription::is_cached`] and [`QueryResults::is_cached`] tell
+    /// them apart from results the server sent in this run.
+    ///
+    /// `storage` is any [`QueryCacheStorage`]. With the `sqlite` cargo
+    /// feature, `SqliteQueryCacheStorage` keeps the cache in a SQLite file:
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "sqlite")]
+    /// # async fn example() -> anyhow::Result<()> {
+    /// # use std::sync::Arc;
+    /// # use convex::{ConvexClientBuilder, SqliteQueryCacheStorage, DEFAULT_QUERY_CACHE_MAX_BYTES};
+    /// let storage = SqliteQueryCacheStorage::open("query-cache.sqlite")?;
+    /// let client = ConvexClientBuilder::new("https://cool-music-123.convex.cloud")
+    ///     .with_query_cache(Arc::new(storage), DEFAULT_QUERY_CACHE_MAX_BYTES)
+    ///     .build()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_query_cache(
+        mut self,
+        storage: Arc<dyn QueryCacheStorage>,
+        max_bytes: usize,
+    ) -> Self {
+        self.query_cache = Some((storage, max_bytes));
+        self
     }
 
     /// Set a custom client ID for this client.
@@ -551,5 +689,1402 @@ impl ConvexClientBuilder {
     /// ```
     pub async fn build(self) -> anyhow::Result<ConvexClient> {
         ConvexClient::new_from_builder(self).await
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use std::{
+        str::FromStr,
+        sync::Arc,
+        time::Duration,
+    };
+
+    use convex_sync_types::{
+        types::SerializedArgs,
+        AuthenticationToken,
+        ClientMessage,
+        LogLinesMessage,
+        Query,
+        QueryId,
+        QuerySetModification,
+        SessionId,
+        StateModification,
+        StateVersion,
+        UdfPath,
+        UserIdentityAttributes,
+    };
+    use futures::StreamExt;
+    use maplit::btreemap;
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+    use tokio::sync::{
+        broadcast,
+        mpsc,
+    };
+
+    use super::ConvexClient;
+    use crate::{
+        base_client::FunctionResult,
+        client::{
+            deployment_to_ws_url,
+            query_cache::{
+                self,
+                QueryCacheStorage,
+            },
+            worker::worker,
+            BaseConvexClient,
+        },
+        sync::{
+            testing::TestProtocolManager,
+            ServerMessage,
+            SyncProtocol,
+        },
+        value::Value,
+        QueryState,
+        QuerySubscription,
+    };
+
+    impl ConvexClient {
+        pub async fn with_test_protocol() -> anyhow::Result<(Self, TestProtocolManager)> {
+            Self::with_test_protocol_and_query_cache(None).await
+        }
+
+        pub async fn with_test_protocol_and_query_cache(
+            storage: Option<Arc<dyn QueryCacheStorage>>,
+        ) -> anyhow::Result<(Self, TestProtocolManager)> {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .try_init();
+
+            // Channels for the `listen` background thread
+            let (response_sender, response_receiver) = mpsc::unbounded_channel();
+            let (request_sender, request_receiver) = mpsc::unbounded_channel();
+
+            // Listener for when each transaction completes
+            let (watch_sender, watch_receiver) = broadcast::channel(1);
+
+            let test_protocol = TestProtocolManager::open(
+                "ws://test.com".parse()?,
+                response_sender,
+                None,
+                "rust-0.0.1",
+            )
+            .await?;
+            let (base_client, query_cache_saver) = match storage {
+                Some(storage) => {
+                    let (base_client, saver) = query_cache::client_with_cache(
+                        "http://test.com/",
+                        crate::DEFAULT_QUERY_CACHE_MAX_BYTES,
+                        storage,
+                        request_sender.clone(),
+                    )
+                    .await;
+                    (base_client, Some(saver))
+                },
+                None => (BaseConvexClient::new(), None),
+            };
+
+            let listen_handle = tokio::spawn(worker(
+                response_receiver,
+                request_receiver,
+                watch_sender,
+                base_client,
+                test_protocol.clone(),
+            ));
+
+            let client = ConvexClient {
+                listen_handle: Some(Arc::new(listen_handle)),
+                request_sender,
+                watch_receiver,
+                query_cache_saver,
+            };
+            Ok((client, test_protocol))
+        }
+    }
+
+    fn fake_mutation_response(result: FunctionResult) -> (ServerMessage, ServerMessage) {
+        let (transition_response, new_version) = fake_transition(StateVersion::initial(), vec![]);
+        let mutation_response = ServerMessage::MutationResponse {
+            request_id: 0,
+            result: result.into(),
+            ts: Some(new_version.ts),
+            log_lines: LogLinesMessage(vec![]),
+        };
+        (mutation_response, transition_response)
+    }
+
+    fn fake_action_response(result: FunctionResult) -> ServerMessage {
+        ServerMessage::ActionResponse {
+            request_id: 0,
+            result: result.into(),
+            log_lines: LogLinesMessage(vec![]),
+        }
+    }
+
+    fn fake_transition(
+        start_version: StateVersion,
+        modifications: Vec<(QueryId, Value)>,
+    ) -> (ServerMessage, StateVersion) {
+        let end_version = StateVersion {
+            ts: start_version.ts.succ().expect("Succ failed"),
+            ..start_version
+        };
+        (
+            ServerMessage::Transition {
+                start_version,
+                end_version,
+                modifications: modifications
+                    .into_iter()
+                    .map(|(query_id, value)| StateModification::QueryUpdated {
+                        query_id,
+                        value,
+                        journal: None,
+                        log_lines: LogLinesMessage(vec![]),
+                    })
+                    .collect(),
+                client_clock_skew: None,
+                server_ts: None,
+            },
+            end_version,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_mutation() -> anyhow::Result<()> {
+        let (mut client, mut test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        let mut res =
+            tokio::spawn(async move { client.mutation("incrementCounter", btreemap! {}).await });
+        test_protocol.wait_until_n_messages_sent(1).await;
+
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Mutation {
+                request_id: 0,
+                udf_path: UdfPath::from_str("incrementCounter")?,
+                args: SerializedArgs::from_args(vec![json!({})])?,
+                component_path: None,
+            }]
+        );
+
+        let mutation_result = FunctionResult::Value(Value::Null);
+        let (mut_resp, transition) = fake_mutation_response(mutation_result.clone());
+        test_protocol.fake_server_response(mut_resp).await?;
+        // Should not be ready until transition completes.
+        tokio::time::timeout(Duration::from_millis(50), &mut res)
+            .await
+            .unwrap_err();
+
+        // Once transition is sent, it is ready.
+        test_protocol.fake_server_response(transition).await?;
+        assert_eq!(res.await??, mutation_result);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_failed_optimistic_update_returns_error_without_sending() -> anyhow::Result<()> {
+        let (mut client, test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        let error = client
+            .mutation_with_optimistic_update("incrementCounter", btreemap! {}, |_store| {
+                anyhow::bail!("bad update")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "bad update");
+
+        // The follow-up mutation calls a different function than the failed one, so
+        // if `mutation_with_optimistic_update` had sent the failed mutation, the
+        // first message sent would not match this one.
+        let mut mutation_client = client.clone();
+        let _mutation = tokio::spawn(async move {
+            mutation_client
+                .mutation("decrementCounter", btreemap! {})
+                .await
+        });
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Mutation {
+                request_id: 0,
+                udf_path: UdfPath::from_str("decrementCounter")?,
+                args: SerializedArgs::from_args(vec![json!({})])?,
+                component_path: None,
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_clients_are_send_and_sync() {
+        fn assert_send_and_sync<T: Send + Sync>() {}
+        assert_send_and_sync::<BaseConvexClient>();
+        assert_send_and_sync::<ConvexClient>();
+    }
+
+    #[tokio::test]
+    async fn test_states_yield_loading_set_by_an_optimistic_update() -> anyhow::Result<()> {
+        let (mut client, mut test_protocol) = ConvexClient::with_test_protocol().await?;
+        let subscription = client.subscribe("getValue1", btreemap! {}).await?;
+        let query_id = subscription.query_id();
+        let mut states = subscription.states();
+        assert_eq!(states.next().await, Some(QueryState::Loading));
+
+        let (transition, version) =
+            fake_transition(StateVersion::initial(), vec![(query_id, 10.into())]);
+        test_protocol.fake_server_response(transition).await?;
+        assert_eq!(
+            states.next().await,
+            Some(QueryState::Result(FunctionResult::Value(10.into())))
+        );
+
+        let mut mutation_client = client.clone();
+        let mutation = tokio::spawn(async move {
+            mutation_client
+                .mutation_with_optimistic_update("setValue1", btreemap! {}, |store| {
+                    store.set_query(&"getValue1".parse()?, &btreemap! {}, None);
+                    Ok(())
+                })
+                .await
+        });
+        assert_eq!(states.next().await, Some(QueryState::Loading));
+
+        let (transition, version) = fake_transition(version, vec![(query_id, 11.into())]);
+        test_protocol
+            .fake_server_response(ServerMessage::MutationResponse {
+                request_id: 0,
+                result: Ok(Value::Null),
+                ts: Some(version.ts),
+                log_lines: LogLinesMessage(vec![]),
+            })
+            .await?;
+        test_protocol.fake_server_response(transition).await?;
+        assert_eq!(
+            states.next().await,
+            Some(QueryState::Result(FunctionResult::Value(11.into())))
+        );
+        assert_eq!(mutation.await??, FunctionResult::Value(Value::Null));
+
+        // A transition that leaves the query's result as it was yields nothing.
+        let (transition, version) = fake_transition(version, vec![]);
+        test_protocol.fake_server_response(transition).await?;
+        let (transition, _) = fake_transition(version, vec![(query_id, 12.into())]);
+        test_protocol.fake_server_response(transition).await?;
+        assert_eq!(
+            states.next().await,
+            Some(QueryState::Result(FunctionResult::Value(12.into())))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_mutation_error() -> anyhow::Result<()> {
+        let (mut client, mut test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        let res =
+            tokio::spawn(async move { client.mutation("incrementCounter", btreemap! {}).await });
+        test_protocol.wait_until_n_messages_sent(1).await;
+        test_protocol.take_sent().await;
+
+        let mutation_result = FunctionResult::ErrorMessage("JEEPERS".into());
+        let (mut_resp, _transition) = fake_mutation_response(mutation_result.clone());
+        test_protocol.fake_server_response(mut_resp).await?;
+        // Errors should be ready immediately (no transition needed)
+        assert_eq!(res.await??, mutation_result);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_action() -> anyhow::Result<()> {
+        let (mut client, mut test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        let action_result = FunctionResult::Value(Value::Null);
+        let server_message = fake_action_response(action_result.clone());
+
+        let res = tokio::spawn(async move { client.action("runAction:hello", btreemap! {}).await });
+        test_protocol.wait_until_n_messages_sent(1).await;
+
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Action {
+                request_id: 0,
+                udf_path: UdfPath::from_str("runAction:hello")?,
+                args: SerializedArgs::from_args(vec![json!({})])?,
+                component_path: None,
+            }]
+        );
+
+        test_protocol.fake_server_response(server_message).await?;
+        assert_eq!(res.await??, action_result);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_auth() -> anyhow::Result<()> {
+        let (mut client, test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        // Set token
+        client.set_auth(Some("myauthtoken".into())).await;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Authenticate {
+                base_version: 0.into(),
+                token: AuthenticationToken::User("myauthtoken".into()),
+            }]
+        );
+
+        // Unset token
+        client.set_auth(None).await;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Authenticate {
+                base_version: 1.into(),
+                token: AuthenticationToken::None,
+            }]
+        );
+
+        // Set admin auth
+        client.set_admin_auth("myadminauth".into(), None).await;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Authenticate {
+                base_version: 2.into(),
+                token: AuthenticationToken::Admin("myadminauth".into(), None),
+            }]
+        );
+
+        // Set admin auth acting as user
+        let acting_as = UserIdentityAttributes {
+            name: Some("Barbara Liskov".into()),
+            ..Default::default()
+        };
+        client
+            .set_admin_auth("myadminauth".into(), Some(acting_as.clone()))
+            .await;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Authenticate {
+                base_version: 3.into(),
+                token: AuthenticationToken::Admin("myadminauth".into(), Some(acting_as)),
+            }]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_auth_callback() -> anyhow::Result<()> {
+        let (mut client, test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        // Set auth via callback
+        let fetcher: crate::client::AuthTokenFetcher = Box::new(|_force_refresh| {
+            Box::pin(async { Ok(AuthenticationToken::User("callback_token".into())) })
+        });
+        client.set_auth_callback(Some(fetcher)).await;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Authenticate {
+                base_version: 0.into(),
+                token: AuthenticationToken::User("callback_token".into()),
+            }]
+        );
+
+        // Clear auth via callback
+        client.set_auth_callback(None).await;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Authenticate {
+                base_version: 1.into(),
+                token: AuthenticationToken::None,
+            }]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_auth_callback_returning_none() -> anyhow::Result<()> {
+        let (mut client, test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        // Callback that returns None (no token)
+        let fetcher: crate::client::AuthTokenFetcher =
+            Box::new(|_force_refresh| Box::pin(async { Ok(AuthenticationToken::None) }));
+        client.set_auth_callback(Some(fetcher)).await;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Authenticate {
+                base_version: 0.into(),
+                token: AuthenticationToken::None,
+            }]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_set_auth_uses_callback_path() -> anyhow::Result<()> {
+        let (mut client, test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        // set_auth with a token should send the same Authenticate message as before
+        client.set_auth(Some("static_token".into())).await;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Authenticate {
+                base_version: 0.into(),
+                token: AuthenticationToken::User("static_token".into()),
+            }]
+        );
+
+        // set_auth(None) clears auth
+        client.set_auth(None).await;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::Authenticate {
+                base_version: 1.into(),
+                token: AuthenticationToken::None,
+            }]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_client_single_subscription() -> anyhow::Result<()> {
+        let (mut client, mut test_protocol) = ConvexClient::with_test_protocol().await?;
+
+        let mut subscription1 = client.subscribe("getValue1", btreemap! {}).await?;
+        let query_id = subscription1.query_id();
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![
+                ClientMessage::Connect {
+                    session_id: SessionId::nil(),
+                    connection_count: 0,
+                    last_close_reason: "InitialConnect".to_string(),
+                    max_observed_timestamp: None,
+                    client_ts: None,
+                },
+                ClientMessage::ModifyQuerySet {
+                    base_version: 0.into(),
+                    new_version: 1.into(),
+                    modifications: vec![QuerySetModification::Add(Query {
+                        query_id,
+                        udf_path: "getValue1".parse()?,
+                        args: SerializedArgs::from_args(vec![json!({})])?,
+                        journal: None,
+                        component_path: None,
+                    })]
+                },
+            ]
+        );
+
+        test_protocol
+            .fake_server_response(
+                fake_transition(
+                    StateVersion::initial(),
+                    vec![(subscription1.query_id(), 10.into())],
+                )
+                .0,
+            )
+            .await?;
+        assert_eq!(
+            subscription1.next().await,
+            Some(FunctionResult::Value(10.into()))
+        );
+        assert_eq!(
+            client.query("getValue1", btreemap! {}).await?,
+            FunctionResult::Value(10.into())
+        );
+
+        drop(subscription1);
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![ClientMessage::ModifyQuerySet {
+                base_version: 1.into(),
+                new_version: 2.into(),
+                modifications: vec![QuerySetModification::Remove { query_id }],
+            }]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_client_subscribe_unsubscribe_subscribe() -> anyhow::Result<()> {
+        let (mut client, mut test_protocol) = ConvexClient::with_test_protocol().await?;
+        let subscription1b: QuerySubscription;
+        {
+            // This subscription goes out of scope and unsubscribes at the end of this
+            // block. The internal num_subscribers value gets decremented.
+            let _ignored = client.subscribe("getValue1", btreemap! {}).await?;
+            subscription1b = client.subscribe("getValue1", btreemap! {}).await?;
+        }
+        // In the buggy scenario, this subscription gets an ID via num_subscribers ID
+        // that matches subscription1b. That triggers a panic.
+        let subscription1c = client.subscribe("getValue1", btreemap! {}).await?;
+        test_protocol.take_sent().await;
+        let mut watch = client.watch_all();
+
+        test_protocol
+            .fake_server_response(
+                fake_transition(StateVersion::initial(), vec![(QueryId::new(0), 10.into())]).0,
+            )
+            .await?;
+
+        let results = watch.next().await.expect("Watch should have results");
+        assert_eq!(
+            results.get(&subscription1b),
+            Some(&FunctionResult::Value(10.into()))
+        );
+        assert_eq!(
+            results.get(&subscription1c),
+            Some(&FunctionResult::Value(10.into()))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_client_consistent_view_watch() -> anyhow::Result<()> {
+        let (mut client, mut test_protocol) = ConvexClient::with_test_protocol().await?;
+        let subscription1 = client.subscribe("getValue1", btreemap! {}).await?;
+        let subscription2a = client.subscribe("getValue2", btreemap! {}).await?;
+        let subscription2b = client.subscribe("getValue2", btreemap! {}).await?;
+        let subscription3 = client.subscribe("getValue3", btreemap! {}).await?;
+        test_protocol.take_sent().await;
+        let mut watch = client.watch_all();
+
+        test_protocol
+            .fake_server_response(
+                fake_transition(
+                    StateVersion::initial(),
+                    vec![(QueryId::new(0), 10.into()), (QueryId::new(1), 20.into())],
+                )
+                .0,
+            )
+            .await?;
+
+        let results = watch.next().await.expect("Watch should have results");
+        assert_eq!(
+            results.get(&subscription1),
+            Some(&FunctionResult::Value(10.into()))
+        );
+        assert_eq!(
+            results.get(&subscription2a),
+            Some(&FunctionResult::Value(20.into()))
+        );
+        assert_eq!(
+            results.get(&subscription2b),
+            Some(&FunctionResult::Value(20.into()))
+        );
+        assert_eq!(results.get(&subscription3), None);
+        assert_eq!(
+            results.iter().collect::<Vec<_>>(),
+            vec![
+                (subscription1.id(), Some(&FunctionResult::Value(10.into()))),
+                (subscription2a.id(), Some(&FunctionResult::Value(20.into()))),
+                (subscription2b.id(), Some(&FunctionResult::Value(20.into()))),
+                (subscription3.id(), None,),
+            ]
+        );
+
+        // Ideally a new watch should immediately give you results, but we don't have
+        // that yet. Need to replace tokio::broadcast with something that buffers 1
+        // item.
+        //let mut watch2 = client.watch();
+        //let results = watch.next().await.expect("Watch should have results");
+        //assert_eq!(results.len(), 3);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_drop_client() -> anyhow::Result<()> {
+        let (mut client, _test_protocol) = ConvexClient::with_test_protocol().await?;
+        let mut subscription1 = client.subscribe("getValue1", btreemap! {}).await?;
+        drop(client);
+        tokio::task::yield_now().await;
+        assert!(subscription1.next().await.is_none());
+        drop(subscription1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_client_separate_queries() -> anyhow::Result<()> {
+        let (mut client, test_protocol) = ConvexClient::with_test_protocol().await?;
+
+        // All three of these should be considered separate
+        let subscription1 = client.subscribe("getValue1", btreemap! {}).await?;
+        let subscription2 = client.subscribe("getValue2", btreemap! {}).await?;
+        let subscription3 = client
+            .subscribe("getValue2", btreemap! {"hello".into() => "world".into()})
+            .await?;
+        assert_ne!(subscription1.query_id(), subscription2.query_id());
+        assert_ne!(subscription2.query_id(), subscription3.query_id());
+
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![
+                ClientMessage::Connect {
+                    session_id: SessionId::nil(),
+                    connection_count: 0,
+                    last_close_reason: "InitialConnect".to_string(),
+                    max_observed_timestamp: None,
+                    client_ts: None,
+                },
+                ClientMessage::ModifyQuerySet {
+                    base_version: 0.into(),
+                    new_version: 1.into(),
+                    modifications: vec![QuerySetModification::Add(Query {
+                        query_id: subscription1.query_id(),
+                        udf_path: "getValue1".parse()?,
+                        args: SerializedArgs::from_args(vec![json!({})])?,
+                        journal: None,
+                        component_path: None,
+                    })]
+                },
+                ClientMessage::ModifyQuerySet {
+                    base_version: 1.into(),
+                    new_version: 2.into(),
+                    modifications: vec![QuerySetModification::Add(Query {
+                        query_id: subscription2.query_id(),
+                        udf_path: "getValue2".parse()?,
+                        args: SerializedArgs::from_args(vec![json!({})])?,
+                        journal: None,
+                        component_path: None,
+                    })]
+                },
+                ClientMessage::ModifyQuerySet {
+                    base_version: 2.into(),
+                    new_version: 3.into(),
+                    modifications: vec![QuerySetModification::Add(Query {
+                        query_id: subscription3.query_id(),
+                        udf_path: "getValue2".parse()?,
+                        args: SerializedArgs::from_args(vec![json!({"hello": "world"})])?,
+                        journal: None,
+                        component_path: None,
+                    })]
+                },
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_client_two_identical_queries() -> anyhow::Result<()> {
+        let (mut client, mut test_protocol) = ConvexClient::with_test_protocol().await?;
+
+        // These two should be considered the same query.
+        let mut subscription1 = client.subscribe("getValue", btreemap! {}).await?;
+        let mut subscription2 = client.subscribe("getValue", btreemap! {}).await?;
+
+        assert_ne!(subscription1.subscriber_id, subscription2.subscriber_id);
+        assert_eq!(subscription1.query_id(), subscription2.query_id());
+        let query_id = subscription1.query_id();
+
+        assert_eq!(
+            test_protocol.take_sent().await,
+            vec![
+                ClientMessage::Connect {
+                    session_id: SessionId::nil(),
+                    connection_count: 0,
+                    last_close_reason: "InitialConnect".to_string(),
+                    max_observed_timestamp: None,
+                    client_ts: None,
+                },
+                ClientMessage::ModifyQuerySet {
+                    base_version: 0.into(),
+                    new_version: 1.into(),
+                    modifications: vec![QuerySetModification::Add(Query {
+                        query_id,
+                        udf_path: "getValue".parse()?,
+                        args: SerializedArgs::from_args(vec![json!({})])?,
+                        journal: None,
+                        component_path: None,
+                    })]
+                },
+            ]
+        );
+
+        let mut version = StateVersion::initial();
+        for i in 1..5 {
+            let (transition, new_version) = fake_transition(version, vec![(query_id, i.into())]);
+            test_protocol.fake_server_response(transition).await?;
+            version = new_version;
+
+            assert_eq!(
+                subscription1.next().await,
+                Some(FunctionResult::Value(i.into()))
+            );
+            assert_eq!(
+                subscription2.next().await,
+                Some(FunctionResult::Value(i.into()))
+            );
+        }
+
+        // A new subscription should auto-initialize with the value if available
+        let mut subscription3 = client.subscribe("getValue", btreemap! {}).await?;
+        assert_eq!(
+            subscription3.next().await,
+            Some(FunctionResult::Value(4.into())),
+        );
+
+        // Dropping sub1 and sub2 should still maintain subscription
+        drop(subscription1);
+        drop(subscription2);
+        let (transition, _new_version) = fake_transition(version, vec![(query_id, 5.into())]);
+        test_protocol.fake_server_response(transition).await?;
+        assert_eq!(
+            subscription3.next().await,
+            Some(FunctionResult::Value(5.into())),
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_deployment_url() -> anyhow::Result<()> {
+        assert_eq!(
+            deployment_to_ws_url("http://flying-shark-123.convex.cloud".parse()?)?.to_string(),
+            "ws://flying-shark-123.convex.cloud/api/sync",
+        );
+        assert_eq!(
+            deployment_to_ws_url("https://flying-shark-123.convex.cloud".parse()?)?.to_string(),
+            "wss://flying-shark-123.convex.cloud/api/sync",
+        );
+        assert_eq!(
+            deployment_to_ws_url("ws://flying-shark-123.convex.cloud".parse()?)?.to_string(),
+            "ws://flying-shark-123.convex.cloud/api/sync",
+        );
+        assert_eq!(
+            deployment_to_ws_url("wss://flying-shark-123.convex.cloud".parse()?)?.to_string(),
+            "wss://flying-shark-123.convex.cloud/api/sync",
+        );
+        assert_eq!(
+            deployment_to_ws_url("ftp://flying-shark-123.convex.cloud".parse()?)
+                .unwrap_err()
+                .to_string(),
+            "Unknown scheme ftp. Expected http or https.",
+        );
+        Ok(())
+    }
+
+    /// The kinds of the messages sent, with the token of each `Authenticate`.
+    async fn sent_auth_and_query_sets(
+        test_protocol: &TestProtocolManager,
+    ) -> Vec<Option<AuthenticationToken>> {
+        test_protocol
+            .take_sent()
+            .await
+            .into_iter()
+            .map(|message| match message {
+                ClientMessage::Authenticate { token, .. } => Some(token),
+                ClientMessage::ModifyQuerySet { .. } => None,
+                other => panic!("unexpected message {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_requests_are_answered_while_the_auth_fetcher_runs() -> anyhow::Result<()> {
+        let (mut client, test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        // An app that launches offline may have a fetcher that waits on the
+        // network.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fetcher_release = release.clone();
+        let fetcher: crate::client::AuthTokenFetcher = Box::new(move |_force_refresh| {
+            let release = fetcher_release.clone();
+            Box::pin(async move {
+                release.notified().await;
+                Ok(AuthenticationToken::User("alice".into()))
+            })
+        });
+        client.set_auth_callback(Some(fetcher)).await;
+        let _subscription =
+            tokio::time::timeout(Duration::from_secs(1), client.subscribe("q", btreemap! {}))
+                .await
+                .expect("subscribe waited for the auth fetcher")?;
+
+        // The subscription was made after signing in, so its query is sent
+        // after the token.
+        release.notify_one();
+        test_protocol.wait_until_n_messages_sent(2).await;
+        assert_eq!(
+            sent_auth_and_query_sets(&test_protocol).await,
+            vec![Some(AuthenticationToken::User("alice".into())), None]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_auth_fetcher_that_never_returns_can_be_replaced() -> anyhow::Result<()> {
+        let (mut client, test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        let never: crate::client::AuthTokenFetcher =
+            Box::new(|_force_refresh| Box::pin(std::future::pending()));
+        client.set_auth_callback(Some(never)).await;
+        let _subscription =
+            tokio::time::timeout(Duration::from_secs(1), client.subscribe("q", btreemap! {}))
+                .await
+                .expect("subscribe waited for the auth fetcher")?;
+
+        client.set_auth(Some("bob".into())).await;
+        test_protocol.wait_until_n_messages_sent(2).await;
+        assert_eq!(
+            sent_auth_and_query_sets(&test_protocol).await,
+            vec![Some(AuthenticationToken::User("bob".into())), None]
+        );
+
+        // The worker has stopped waiting for the first fetcher: it sends
+        // later requests.
+        let _subscription = client.subscribe("q2", btreemap! {}).await?;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        assert_eq!(sent_auth_and_query_sets(&test_protocol).await, vec![None]);
+        Ok(())
+    }
+
+    /// Makes a mutation while a sign-in as alice is fetching its token, then
+    /// replaces that sign-in with `replacement`. The mutation was made for
+    /// alice, so it must fail rather than be sent after `replacement`'s
+    /// token.
+    async fn replace_sign_in_with_a_mutation_waiting(
+        replacement: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let (mut client, test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        let alice: crate::client::AuthTokenFetcher =
+            Box::new(|_force_refresh| Box::pin(std::future::pending()));
+        client.set_auth_callback(Some(alice)).await;
+        // `BaseConvexClient::mutation_with_optimistic_update` runs the update
+        // when the worker takes the mutation, so `accepted` proves the worker
+        // took it before the sign-in is replaced.
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let mutation_accepted = accepted.clone();
+        let mut mutation_client = client.clone();
+        let mutation = tokio::spawn(async move {
+            mutation_client
+                .mutation_with_optimistic_update("messages:send", btreemap! {}, move |_| {
+                    mutation_accepted.notify_one();
+                    Ok(())
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), accepted.notified()).await?;
+
+        client.set_auth(replacement.map(String::from)).await;
+        let result = tokio::time::timeout(Duration::from_secs(1), mutation)
+            .await
+            .expect("the mutation didn't fail when its sign-in was replaced")??;
+        assert_eq!(
+            result,
+            FunctionResult::ErrorMessage(
+                "Authentication changed before the request completed".into()
+            )
+        );
+
+        // Only the replacement's token and the query are sent.
+        let _subscription = client.subscribe("q", btreemap! {}).await?;
+        test_protocol.wait_until_n_messages_sent(2).await;
+        let token = match replacement {
+            Some(token) => AuthenticationToken::User(token.into()),
+            None => AuthenticationToken::None,
+        };
+        assert_eq!(
+            sent_auth_and_query_sets(&test_protocol).await,
+            vec![Some(token), None]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_mutation_fails_when_another_user_replaces_its_pending_sign_in(
+    ) -> anyhow::Result<()> {
+        replace_sign_in_with_a_mutation_waiting(Some("bob")).await
+    }
+
+    #[tokio::test]
+    async fn test_mutation_fails_when_signing_out_replaces_its_pending_sign_in(
+    ) -> anyhow::Result<()> {
+        replace_sign_in_with_a_mutation_waiting(None).await
+    }
+
+    #[tokio::test]
+    async fn test_requests_are_answered_while_offline() -> anyhow::Result<()> {
+        let (mut client, test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+        test_protocol.set_offline(true);
+
+        let answered = tokio::time::timeout(Duration::from_secs(1), async {
+            let a = client.subscribe("getValue1", btreemap! {}).await?;
+            let b = client.subscribe("getValue2", btreemap! {}).await?;
+            anyhow::Ok((a, b))
+        })
+        .await;
+        let (_a, _b) = answered.expect("subscribe blocked while offline")?;
+        assert!(test_protocol.take_sent().await.is_empty());
+
+        // Once connected, the queued messages go out in order.
+        test_protocol.set_offline(false);
+        test_protocol.wait_until_n_messages_sent(2).await;
+        let versions: Vec<_> = test_protocol
+            .take_sent()
+            .await
+            .into_iter()
+            .map(|message| match message {
+                ClientMessage::ModifyQuerySet {
+                    base_version,
+                    new_version,
+                    ..
+                } => (base_version, new_version),
+                other => panic!("unexpected message {other:?}"),
+            })
+            .collect();
+        assert_eq!(versions, vec![(0.into(), 1.into()), (1.into(), 2.into())]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_query_cache_restores_results_in_the_next_run() -> anyhow::Result<()> {
+        let storage = Arc::new(MemoryStorage::default());
+        let (mut client, mut test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+        let mut subscription = client.subscribe("getValue1", btreemap! {}).await?;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        test_protocol
+            .fake_server_response(
+                fake_transition(
+                    StateVersion::initial(),
+                    vec![(subscription.query_id(), 10.into())],
+                )
+                .0,
+            )
+            .await?;
+        assert_eq!(
+            subscription.next().await,
+            Some(FunctionResult::Value(10.into()))
+        );
+        assert!(!subscription.is_cached());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while storage.load().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        drop(subscription);
+        drop(client);
+
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage)).await?;
+        let mut subscription = client.subscribe("getValue1", btreemap! {}).await?;
+        assert_eq!(
+            subscription.next().await,
+            Some(FunctionResult::Value(10.into()))
+        );
+        assert!(subscription.is_cached());
+        Ok(())
+    }
+
+    /// Storage whose `load` fails, though its snapshot can be saved over.
+    struct UnreadableStorage(Arc<MemoryStorage>);
+
+    impl QueryCacheStorage for UnreadableStorage {
+        fn load(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            anyhow::bail!("database is locked")
+        }
+
+        fn save(&self, snapshot: &[u8]) -> anyhow::Result<()> {
+            self.0.save(snapshot)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_signing_out_deletes_results_that_failed_to_load() -> anyhow::Result<()> {
+        let storage = storage_with_cached_value().await?;
+        let unreadable = Arc::new(UnreadableStorage(storage.clone()));
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(unreadable)).await?;
+        client.set_auth(None).await;
+        assert!(!storage.has_cached_value());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_query_waits_for_the_server_rather_than_return_a_cached_result(
+    ) -> anyhow::Result<()> {
+        let storage = storage_with_cached_value().await?;
+        let (mut client, mut test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage)).await?;
+        let subscription = client.subscribe("getValue1", btreemap! {}).await?;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        let mut query_client = client.clone();
+        let query =
+            tokio::spawn(async move { query_client.query("getValue1", btreemap! {}).await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!query.is_finished(), "query returned the cached result");
+        let transition = fake_transition(
+            StateVersion::initial(),
+            vec![(subscription.query_id(), 20.into())],
+        );
+        test_protocol.fake_server_response(transition.0).await?;
+        assert_eq!(query.await??, FunctionResult::Value(20.into()));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_saving_the_query_cache_doesnt_reset_the_reconnect_backoff() -> anyhow::Result<()>
+    {
+        let storage = Arc::new(MemoryStorage::default());
+        let (mut client, mut test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage)).await?;
+        let _subscription = client.subscribe("getValue1", btreemap! {}).await?;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        let mut longest_delay = Duration::ZERO;
+        for _ in 0..8 {
+            // Long enough for the save task to ask for a snapshot.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            test_protocol.take_sent().await;
+            let failed_at = tokio::time::Instant::now();
+            test_protocol
+                .fake_server_response(ServerMessage::FatalError {
+                    error_message: "overloaded".into(),
+                })
+                .await?;
+            // The client resends its query once it has reconnected.
+            while test_protocol.take_sent().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            longest_delay = longest_delay.max(failed_at.elapsed());
+        }
+        assert!(longest_delay > Duration::from_secs(1), "{longest_delay:?}");
+        Ok(())
+    }
+
+    /// Storage in memory, whose first `failing_saves` saves fail.
+    #[derive(Default)]
+    struct MemoryStorage {
+        snapshot: parking_lot::Mutex<Option<Vec<u8>>>,
+        failing_saves: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MemoryStorage {
+        /// Whether the saved snapshot has a result for the query `getValue1`.
+        fn has_cached_value(&self) -> bool {
+            let snapshot = self.snapshot.lock().clone().unwrap_or_default();
+            String::from_utf8_lossy(&snapshot).contains("getValue1")
+        }
+    }
+
+    impl QueryCacheStorage for MemoryStorage {
+        fn load(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(self.snapshot.lock().clone())
+        }
+
+        fn save(&self, snapshot: &[u8]) -> anyhow::Result<()> {
+            use std::sync::atomic::Ordering;
+            let failing =
+                self.failing_saves
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            anyhow::ensure!(failing.is_err(), "disk full");
+            *self.snapshot.lock() = Some(snapshot.to_vec());
+            Ok(())
+        }
+    }
+
+    /// Storage holding a result for `getValue1` that a client without auth
+    /// saved in an earlier run.
+    async fn storage_with_cached_value() -> anyhow::Result<Arc<MemoryStorage>> {
+        storage_with_cached_value_for(None).await
+    }
+
+    /// Like `storage_with_cached_value`, for a client signed in with `token`.
+    async fn storage_with_cached_value_for(
+        token: Option<String>,
+    ) -> anyhow::Result<Arc<MemoryStorage>> {
+        let storage = Arc::new(MemoryStorage::default());
+        let (mut client, mut test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+        let signed_in = token.is_some();
+        if signed_in {
+            client.set_auth(token).await;
+        }
+        let mut subscription = client.subscribe("getValue1", btreemap! {}).await?;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        let (mut transition, _) = fake_transition(
+            StateVersion::initial(),
+            vec![(subscription.query_id(), 10.into())],
+        );
+        if let (true, ServerMessage::Transition { end_version, .. }) = (signed_in, &mut transition)
+        {
+            end_version.identity.incr();
+        }
+        test_protocol.fake_server_response(transition).await?;
+        subscription.next().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !storage.has_cached_value() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(storage)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_save_is_retried() -> anyhow::Result<()> {
+        let storage = storage_with_cached_value().await?;
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+
+        // Bob signs in, which deletes the anonymous user's cached result.
+        // The save of that deletion fails, and nothing changes the cache
+        // again.
+        storage
+            .failing_saves
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        client.set_auth(Some(user_jwt("bob"))).await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while storage.has_cached_value() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the deletion was never saved"))?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_changing_user_saves_the_deletion_right_away() -> anyhow::Result<()> {
+        let storage = storage_with_cached_value().await?;
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+        // Let the save task take its first tick, which finds nothing to save.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        // Time is paused and this test doesn't sleep again, so the save
+        // task's next tick never comes.
+        client.set_auth(Some(user_jwt("bob"))).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while storage.has_cached_value() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the deletion waited for the next tick"
+            );
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_changing_user_then_dropping_the_client_saves_the_deletion() -> anyhow::Result<()>
+    {
+        let storage = storage_with_cached_value().await?;
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+
+        // Dropping the last `ConvexClient` aborts the worker, so the deletion
+        // has to be in storage by the time `set_auth` returns.
+        client.set_auth(Some(user_jwt("bob"))).await;
+        drop(client);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(
+            !storage.has_cached_value(),
+            "the previous user's result is still in storage"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_changing_user_returns_after_one_failed_save() -> anyhow::Result<()> {
+        let storage = storage_with_cached_value().await?;
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+        storage
+            .failing_saves
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+
+        let started = tokio::time::Instant::now();
+        client.set_auth(Some(user_jwt("bob"))).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(storage.has_cached_value());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_signing_out_while_saves_back_off_saves_the_deletion_right_away(
+    ) -> anyhow::Result<()> {
+        let storage = storage_with_cached_value().await?;
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+
+        // Alice signs in, and saving the deletion of the anonymous user's
+        // result keeps failing until the save task waits up to
+        // `MAX_SAVE_BACKOFF` between attempts.
+        storage
+            .failing_saves
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        client.set_auth(Some(user_jwt("alice"))).await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(storage.has_cached_value());
+
+        // Storage recovers, and alice signs out during a wait.
+        storage
+            .failing_saves
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let started = tokio::time::Instant::now();
+        client.set_auth(None).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the save waited {:?} for the retry backoff",
+            started.elapsed()
+        );
+        assert!(!storage.has_cached_value());
+        Ok(())
+    }
+
+    fn user_jwt(subject: &str) -> String {
+        let claims = json!({ "iss": "https://auth.example.com", "sub": subject });
+        let payload = base64::encode_config(claims.to_string(), base64::URL_SAFE_NO_PAD);
+        format!("header.{payload}.signature")
+    }
+
+    #[tokio::test]
+    async fn test_rejected_token_tells_subscribers_the_cached_result_is_gone() -> anyhow::Result<()>
+    {
+        let storage = storage_with_cached_value_for(Some(user_jwt("alice"))).await?;
+        let (mut client, mut test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage)).await?;
+        client.set_auth(Some(user_jwt("alice"))).await;
+        let mut watch = client.watch_all();
+        let subscription = client.subscribe("getValue1", btreemap! {}).await?;
+        assert!(subscription.is_cached());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let results = watch
+                    .next()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("watch_all ended"))?;
+                if results.get(subscription.id()).is_some() {
+                    return anyhow::Ok(());
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("watch_all never saw the cached result"))??;
+
+        test_protocol
+            .fake_server_response(ServerMessage::AuthError {
+                error_message: "token expired".into(),
+                base_version: None,
+                auth_update_attempted: None,
+            })
+            .await?;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let results = watch
+                    .next()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("watch_all ended"))?;
+                if results.get(subscription.id()).is_none() {
+                    return anyhow::Ok(());
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("watch_all never saw the cached result deleted"))??;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_subscribing_to_a_cached_query_yields_it_once() -> anyhow::Result<()> {
+        let storage = storage_with_cached_value().await?;
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage)).await?;
+        let mut subscription = client.subscribe("getValue1", btreemap! {}).await?;
+        assert_eq!(
+            subscription.next().await,
+            Some(FunctionResult::Value(10.into()))
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), subscription.next())
+                .await
+                .is_err(),
+            "the cached value was yielded twice"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_signing_in_as_someone_else_updates_a_cached_subscription() -> anyhow::Result<()> {
+        let storage = storage_with_cached_value().await?;
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage)).await?;
+        let mut results = client.subscribe("getValue1", btreemap! {}).await?;
+        let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+        assert_eq!(results.next().await, Some(FunctionResult::Value(10.into())));
+        assert_eq!(
+            states.next().await,
+            Some(QueryState::Result(FunctionResult::Value(10.into())))
+        );
+        assert!(states.is_cached());
+
+        // Bob signs in, which deletes the anonymous user's cached results.
+        client.set_auth(Some(user_jwt("bob"))).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), states.next()).await?,
+            Some(QueryState::Loading)
+        );
+        assert!(!states.is_cached());
+
+        // A stream of results has nothing to yield for the deletion, so the
+        // last result it yielded is still the cached one.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), results.next())
+                .await
+                .is_err()
+        );
+        assert!(
+            results.is_cached(),
+            "a deleted cached result reads as confirmed by the server"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_states_yield_when_the_server_confirms_a_cached_result() -> anyhow::Result<()> {
+        let storage = storage_with_cached_value().await?;
+        let (mut client, mut test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage)).await?;
+        let subscription = client.subscribe("getValue1", btreemap! {}).await?;
+        let query_id = subscription.query_id();
+        let mut states = subscription.states();
+        assert!(states.is_cached());
+        let cached = Some(QueryState::Result(FunctionResult::Value(10.into())));
+        assert_eq!(states.next().await, cached);
+        assert!(states.is_cached());
+
+        let transition = fake_transition(StateVersion::initial(), vec![(query_id, 10.into())]).0;
+        test_protocol.fake_server_response(transition).await?;
+        assert_eq!(states.next().await, cached);
+        assert!(!states.is_cached());
+        Ok(())
     }
 }

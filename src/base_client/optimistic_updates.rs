@@ -311,3 +311,222 @@ impl OptimisticQueryResults {
         self.query_results.get(query_token)?.result.clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use maplit::btreemap;
+
+    use super::*;
+
+    fn path(p: &str) -> UdfPath {
+        UdfPath::from_str(p).unwrap()
+    }
+
+    fn server_results(value: Value) -> QueryResultsMap {
+        btreemap! {
+            serialize_path_and_args(&path("counter:get").canonicalize(), &btreemap! {}) => Query {
+                result: Some(FunctionResult::Value(value)),
+                udf_path: path("counter:get").canonicalize(),
+                args: btreemap! {},
+            },
+        }
+    }
+
+    fn increment() -> OptimisticUpdate {
+        Box::new(|store| {
+            let path = path("counter:get");
+            let args = btreemap! {};
+            let Some(&Value::Float64(current)) = store.get_query(&path, &args) else {
+                return Ok(());
+            };
+            store.set_query(&path, &args, Some(Value::Float64(current + 1.0)));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_updates_are_replayed_on_new_server_results_until_dropped() {
+        let token = serialize_path_and_args(&path("counter:get").canonicalize(), &btreemap! {});
+        let mut results = OptimisticQueryResults::default();
+        results.ingest_query_results_from_server(server_results(1.0.into()), &BTreeSet::new());
+
+        let changed = results
+            .apply_optimistic_update(increment(), RequestId::new(0))
+            .unwrap();
+        assert_eq!(changed, BTreeSet::from([token.clone()]));
+        assert_eq!(
+            results.query_result(&token),
+            Some(FunctionResult::Value(2.0.into()))
+        );
+
+        // New server data arrives while the mutation is in flight.
+        results.ingest_query_results_from_server(server_results(5.0.into()), &BTreeSet::new());
+        assert_eq!(
+            results.query_result(&token),
+            Some(FunctionResult::Value(6.0.into()))
+        );
+
+        // The mutation's result is reflected by the server.
+        let changed = results.ingest_query_results_from_server(
+            server_results(6.0.into()),
+            &BTreeSet::from([RequestId::new(0)]),
+        );
+        assert!(changed.is_empty());
+        assert_eq!(
+            results.query_result(&token),
+            Some(FunctionResult::Value(6.0.into()))
+        );
+        assert!(results.optimistic_updates.is_empty());
+    }
+
+    #[test]
+    fn test_updates_stack_and_roll_back_independently() {
+        let token = serialize_path_and_args(&path("counter:get").canonicalize(), &btreemap! {});
+        let mut results = OptimisticQueryResults::default();
+        results.ingest_query_results_from_server(server_results(1.0.into()), &BTreeSet::new());
+        results
+            .apply_optimistic_update(increment(), RequestId::new(0))
+            .unwrap();
+        results
+            .apply_optimistic_update(increment(), RequestId::new(1))
+            .unwrap();
+        assert_eq!(
+            results.query_result(&token),
+            Some(FunctionResult::Value(3.0.into()))
+        );
+
+        // The first mutation fails, so only the second update remains.
+        results.ingest_query_results_from_server(
+            server_results(1.0.into()),
+            &BTreeSet::from([RequestId::new(0)]),
+        );
+        assert_eq!(
+            results.query_result(&token),
+            Some(FunctionResult::Value(2.0.into()))
+        );
+    }
+
+    #[test]
+    fn test_set_query_to_loading_and_errors_read_as_none() {
+        let token = serialize_path_and_args(&path("counter:get").canonicalize(), &btreemap! {});
+        let mut results = OptimisticQueryResults::default();
+        results.ingest_query_results_from_server(
+            btreemap! {
+                token.clone() => Query {
+                    result: Some(FunctionResult::ErrorMessage("boom".into())),
+                    udf_path: path("counter:get").canonicalize(),
+                    args: btreemap! {},
+                },
+            },
+            &BTreeSet::new(),
+        );
+        let seen = std::sync::Arc::new(parking_lot::Mutex::new(vec![]));
+        let seen_in_update = seen.clone();
+        results
+            .apply_optimistic_update(
+                Box::new(move |store| {
+                    seen_in_update.lock().push(
+                        store
+                            .get_query(&path("counter:get"), &btreemap! {})
+                            .cloned(),
+                    );
+                    store.set_query(&path("counter:get"), &btreemap! {}, None);
+                    Ok(())
+                }),
+                RequestId::new(0),
+            )
+            .unwrap();
+        assert_eq!(*seen.lock(), vec![None]);
+        assert_eq!(results.query_result(&token), None);
+    }
+
+    #[test]
+    fn test_get_all_queries_filters_by_name() {
+        let mut query_results = QueryResultsMap::new();
+        let mut store = OptimisticLocalStore::new(&mut query_results);
+        let channel_a = btreemap! { "channel".into() => "a".into() };
+        let channel_b = btreemap! { "channel".into() => "b".into() };
+        store.set_query(
+            &path("messages:list"),
+            &channel_a,
+            Some(Value::Array(vec![])),
+        );
+        store.set_query(&path("messages.js:list"), &channel_b, None);
+        store.set_query(&path("counter:get"), &btreemap! {}, Some(1.0.into()));
+
+        let mut all: Vec<_> = store.get_all_queries(&path("messages:list")).collect();
+        all.sort_by_key(|query| format!("{:?}", query.args));
+        let empty = Value::Array(vec![]);
+        assert_eq!(
+            all,
+            vec![
+                OptimisticQuery {
+                    args: &channel_a,
+                    value: Some(&empty),
+                },
+                OptimisticQuery {
+                    args: &channel_b,
+                    value: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_update_returning_error_is_undone_and_dropped() {
+        let token = serialize_path_and_args(&path("counter:get").canonicalize(), &btreemap! {});
+        let mut results = OptimisticQueryResults::default();
+        results.ingest_query_results_from_server(server_results(1.0.into()), &BTreeSet::new());
+        results
+            .apply_optimistic_update(increment(), RequestId::new(0))
+            .unwrap();
+
+        // Fails only when replayed on new data, after a partial write.
+        results
+            .apply_optimistic_update(
+                Box::new(|store| {
+                    let path = path("counter:get");
+                    let args = btreemap! {};
+                    let Some(&Value::Float64(current)) = store.get_query(&path, &args) else {
+                        return Ok(());
+                    };
+                    store.set_query(&path, &args, Some(Value::Null));
+                    anyhow::ensure!(current < 5.0, "replay failed");
+                    Ok(())
+                }),
+                RequestId::new(1),
+            )
+            .unwrap();
+        assert_eq!(
+            results.query_result(&token),
+            Some(FunctionResult::Value(Value::Null))
+        );
+
+        results.ingest_query_results_from_server(server_results(10.0.into()), &BTreeSet::new());
+        assert_eq!(
+            results.query_result(&token),
+            Some(FunctionResult::Value(11.0.into()))
+        );
+        assert_eq!(results.optimistic_updates.len(), 1);
+
+        // An update that fails on its first run returns its error and is never
+        // registered.
+        let error = results
+            .apply_optimistic_update(
+                Box::new(|store| {
+                    store.set_query(&path("counter:get"), &btreemap! {}, None);
+                    anyhow::bail!("bad update");
+                }),
+                RequestId::new(2),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "bad update");
+        assert_eq!(
+            results.query_result(&token),
+            Some(FunctionResult::Value(11.0.into()))
+        );
+        assert_eq!(results.optimistic_updates.len(), 1);
+    }
+}

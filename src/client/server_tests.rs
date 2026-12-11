@@ -257,3 +257,172 @@ async fn test_messages_from_the_previous_connection_are_ignored() -> anyhow::Res
     assert!(!server.connects_within(Duration::from_secs(1)).await);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_requests_made_while_reconnecting_are_sent_once() -> anyhow::Result<()> {
+    let server = FakeServer::start().await?;
+    let mut client = ConvexClient::new(&server.url()?).await?;
+    // The client worker is reconnecting until the callback's refresh is
+    // released.
+    let (refreshing, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    client
+        .set_auth_callback(Some(blocking_auth_callback(
+            "token",
+            refreshing.clone(),
+            release.clone(),
+        )))
+        .await;
+    let mut connection = server.accept().await?;
+    connection.receive_authenticate().await?;
+
+    // The token expires, and requests arrive while the client refreshes it.
+    connection.send(auth_error()).await?;
+    tokio::time::timeout(TIMEOUT, refreshing.notified()).await?;
+    let mut mutation_client = client.clone();
+    // `BaseConvexClient::mutation_with_optimistic_update` runs the update when
+    // the worker takes the mutation, so `accepted` proves the worker took it
+    // during the refresh and not after the reconnect.
+    let accepted = Arc::new(Notify::new());
+    let mutation_accepted = accepted.clone();
+    let mutation = tokio::spawn(async move {
+        mutation_client
+            .mutation_with_optimistic_update("messages:send", btreemap! {}, move |_| {
+                mutation_accepted.notify_one();
+                Ok(())
+            })
+            .await
+    });
+    let mut subscribe_client = client.clone();
+    let _subscription = tokio::time::timeout(
+        TIMEOUT,
+        subscribe_client.subscribe("messages:list", btreemap! {}),
+    )
+    .await
+    .context("subscribe waited for the token refresh")??;
+    tokio::time::timeout(TIMEOUT, accepted.notified())
+        .await
+        .context("the mutation waited for the token refresh")?;
+    release.notify_one();
+
+    // After reconnecting, the client sends each request once.
+    let mut connection = server.accept().await?;
+    let mut mutations = 0;
+    let mut adds = 0;
+    while let Ok(message) =
+        tokio::time::timeout(Duration::from_millis(500), connection.receive()).await
+    {
+        match message? {
+            ClientMessage::Mutation { .. } => mutations += 1,
+            ClientMessage::ModifyQuerySet { modifications, .. } => {
+                adds += modifications
+                    .iter()
+                    .filter(|modification| matches!(modification, QuerySetModification::Add(_)))
+                    .count();
+            },
+            _ => {},
+        }
+    }
+    assert_eq!(mutations, 1);
+    assert_eq!(adds, 1);
+    mutation.abort();
+    Ok(())
+}
+
+/// An auth callback whose forced refresh signals `refreshing` and waits for
+/// `release`, like a token refresh on a slow network.
+fn blocking_auth_callback(
+    token: &str,
+    refreshing: Arc<Notify>,
+    release: Arc<Notify>,
+) -> crate::client::AuthTokenFetcher {
+    let token = AuthenticationToken::User(token.into());
+    Box::new(move |force_refresh| {
+        let (token, refreshing, release) = (token.clone(), refreshing.clone(), release.clone());
+        Box::pin(async move {
+            if force_refresh {
+                refreshing.notify_one();
+                release.notified().await;
+            }
+            Ok(token)
+        })
+    })
+}
+
+#[tokio::test]
+async fn test_requests_are_answered_when_auth_changes_during_a_reconnect() -> anyhow::Result<()> {
+    let server = FakeServer::start().await?;
+    let mut client = ConvexClient::new(&server.url()?).await?;
+    let (refreshing, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    client
+        .set_auth_callback(Some(blocking_auth_callback(
+            "alice",
+            refreshing.clone(),
+            release.clone(),
+        )))
+        .await;
+    let mut connection = server.accept().await?;
+    connection.receive_authenticate().await?;
+
+    // The token expires, and the app signs in as someone else while the
+    // client refreshes it. The new callback's refresh blocks too.
+    connection.send(auth_error()).await?;
+    tokio::time::timeout(TIMEOUT, refreshing.notified()).await?;
+    let (bob_refreshing, bob_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    client
+        .set_auth_callback(Some(blocking_auth_callback(
+            "bob",
+            bob_refreshing.clone(),
+            bob_release.clone(),
+        )))
+        .await;
+    // The worker answers requests in order, so once this subscription is
+    // answered, it has the new callback.
+    let _messages =
+        tokio::time::timeout(TIMEOUT, client.subscribe("messages:list", btreemap! {})).await??;
+    release.notify_one();
+    tokio::time::timeout(TIMEOUT, bob_refreshing.notified())
+        .await
+        .context("the client didn't refresh with the new callback")?;
+
+    // Requests are still answered while the new callback refreshes.
+    let _users = tokio::time::timeout(TIMEOUT, client.subscribe("users:list", btreemap! {}))
+        .await
+        .context("subscribe waited for the token fetch")??;
+    bob_release.notify_one();
+    let mut connection = server.accept().await?;
+    assert_eq!(
+        connection.receive_authenticate().await?,
+        AuthenticationToken::User("bob".into())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_reconnect_stops_waiting_for_a_replaced_callbacks_refresh() -> anyhow::Result<()> {
+    let server = FakeServer::start().await?;
+    let mut client = ConvexClient::new(&server.url()?).await?;
+    // Alice's refresh is never released, like a token endpoint that hangs.
+    let (refreshing, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    client
+        .set_auth_callback(Some(blocking_auth_callback(
+            "alice",
+            refreshing.clone(),
+            release,
+        )))
+        .await;
+    let mut connection = server.accept().await?;
+    connection.receive_authenticate().await?;
+
+    // The token expires, and the app signs in as bob while the client is
+    // refreshing alice's.
+    connection.send(auth_error()).await?;
+    tokio::time::timeout(TIMEOUT, refreshing.notified()).await?;
+    client.set_auth(Some("bob".into())).await;
+
+    let mut connection = server.accept().await?;
+    assert_eq!(
+        connection.receive_authenticate().await?,
+        AuthenticationToken::User("bob".into())
+    );
+    Ok(())
+}
