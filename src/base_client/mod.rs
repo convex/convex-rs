@@ -1099,8 +1099,16 @@ impl BaseConvexClient {
                 // cached. They still replace restored values. Those for an
                 // earlier token of the same user are cached, because the
                 // server doesn't send them again if they stay the same.
+                let mut previous_users_updates = BTreeSet::new();
                 if end_version.identity >= self.state.user_since {
                     self.remote_query_set.hidden = false;
+                    // The server has replaced the previous user's results, so
+                    // the optimistic updates of their mutations stop applying
+                    // too, even if the mutations are still running.
+                    let latest_results = &self.state.latest_results;
+                    if latest_results.user_changes_of_results != latest_results.user_changes {
+                        previous_users_updates = self.previous_users_optimistic_updates();
+                    }
                     let latest_results = &mut self.state.latest_results;
                     latest_results.user_changes_of_results = latest_results.user_changes;
                     // After a sign-in the server reruns every query but sends
@@ -1122,9 +1130,10 @@ impl BaseConvexClient {
                         }
                     }
                 }
-                let completed_requests = self
+                let mut completed_requests = self
                     .request_manager
                     .remove_and_notify_completed(end_version.ts);
+                completed_requests.extend(previous_users_updates);
                 self.on_query_result_changes(completed_requests);
                 return Ok(Some(self.state.latest_results.clone()));
             },
@@ -3543,6 +3552,30 @@ mod tests {
             next_run.latest_results().get(&subscriber_id),
             Some(&FunctionResult::Value(2.0.into()))
         );
+    }
+
+    #[tokio::test]
+    async fn test_the_previous_users_optimistic_updates_go_once_the_server_answers_the_new_user() {
+        for mut client in [BaseConvexClient::new(), client_with_query_cache(None)] {
+            client.set_auth_fetcher(signed_in_as("alice")).await;
+            let subscriber_id = subscribe_to_counter(&mut client);
+            let query_id = counter_query_id(&client);
+            server_sends(&mut client, query_updated(query_id, 1.0));
+            let _alices = client
+                .mutation_with_optimistic_update(
+                    "counter:set".parse().unwrap(),
+                    BTreeMap::new(),
+                    set_counter(10.0),
+                )
+                .unwrap();
+            client.set_auth_fetcher(signed_in_as("bob")).await;
+            // The server answers bob while alice's mutation is still running.
+            server_sends(&mut client, query_updated(query_id, 2.0));
+            assert_eq!(
+                client.latest_results().get(&subscriber_id),
+                Some(&FunctionResult::Value(2.0.into()))
+            );
+        }
     }
 
     #[tokio::test]

@@ -43,6 +43,9 @@
 - `ConvexClient::subscribe` and `query` no longer return a result that the server
   sent a user who has since signed out or been replaced by another. Until the
   server answers for the new user, the query is loading.
+- When the server answers for a new user, the optimistic updates of the
+  previous user's mutations stop applying, instead of showing over the new
+  user's results until those mutations complete.
 - Dropping a `ConvexClient` just as its connection fails no longer leaves a task
   that uses a whole thread and keeps the tokio runtime from shutting down.
 - `BaseConvexClient::refresh_auth_token` and
