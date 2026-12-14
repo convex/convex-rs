@@ -67,8 +67,11 @@ use optimistic_updates::{
     Query,
     QueryResultsMap,
 };
-use query_cache::QueryCache;
 pub use query_cache::DEFAULT_QUERY_CACHE_MAX_BYTES;
+use query_cache::{
+    QueryCache,
+    UnreadQueryCache,
+};
 
 use self::request_manager::RequestType;
 
@@ -558,6 +561,9 @@ pub struct BaseConvexClient {
     optimistic_query_results: OptimisticQueryResults,
     /// Set by [`BaseConvexClient::with_query_cache`].
     query_cache: Option<QueryCache>,
+    /// Set by [`BaseConvexClient::with_unread_query_cache`] until
+    /// `query_cache` is.
+    unread_query_cache: Option<UnreadQueryCache>,
     /// Set by [`BaseConvexClient::on_query_cache_owner_change`].
     on_query_cache_owner_change: Option<Box<dyn Fn() + Send + Sync>>,
     request_manager: RequestManager,
@@ -587,6 +593,7 @@ impl BaseConvexClient {
             remote_query_set,
             optimistic_query_results,
             query_cache: None,
+            unread_query_cache: None,
             on_query_cache_owner_change: None,
             next_request_id,
             auth_changed_at: 0,
@@ -614,6 +621,57 @@ impl BaseConvexClient {
         query_cache.set_token(&client.state.token, false);
         client.query_cache = Some(query_cache);
         client
+    }
+
+    /// Like [`with_query_cache`](Self::with_query_cache()) when the snapshot
+    /// from a previous run exists but can't be read yet. The client works
+    /// without a cache until
+    /// [`restore_query_cache`](Self::restore_query_cache()) passes it the
+    /// snapshot.
+    ///
+    /// Until then
+    /// [`take_query_cache_snapshot`](Self::take_query_cache_snapshot())
+    /// returns `None`, so the caller doesn't save over the snapshot, unless
+    /// the app signs out or in as someone else.
+    pub(crate) fn with_unread_query_cache(deployment_url: &str, max_bytes: usize) -> Self {
+        let mut client = Self::new();
+        client.unread_query_cache = Some(UnreadQueryCache::new(deployment_url, max_bytes));
+        client
+    }
+
+    /// Turns the query cache on for a client created by
+    /// [`with_unread_query_cache`](Self::with_unread_query_cache()), now that
+    /// `saved` could be read. Does nothing if the user changed meanwhile,
+    /// which turned the cache on without the snapshot.
+    ///
+    /// Queries still loading get their cached results, so call
+    /// [`take_unpublished_results`](Self::take_unpublished_results()) after
+    /// this.
+    pub(crate) fn restore_query_cache(&mut self, saved: Option<&[u8]>) {
+        let Some(unread) = self.unread_query_cache.take() else {
+            return;
+        };
+        let mut query_cache = unread.read(saved);
+        query_cache.set_token(&self.state.token, false);
+        // Results the server has sent in this run are shown rather than
+        // restored ones, and those for the current user are saved.
+        let answered: BTreeSet<_> = self
+            .remote_query_set
+            .remote_query_set
+            .keys()
+            .copied()
+            .collect();
+        for query_id in &answered {
+            if let Some(query_token) = self.state.query_token(*query_id) {
+                query_cache.forget_restored(&query_token);
+            }
+        }
+        self.query_cache = Some(query_cache);
+        let version = self.remote_query_set.version;
+        if version != StateVersion::initial() && version.identity == self.state.identity_version {
+            self.record_cached_queries(&answered, version.ts.into());
+        }
+        self.unpublished_results |= self.on_query_result_changes(BTreeSet::new());
     }
 
     /// Update state to be subscribed to a query and add subscription request to
@@ -909,9 +967,8 @@ impl BaseConvexClient {
         self.outgoing_message_queue.insert(position, message);
         self.state.auth_fetcher = fetcher;
         self.state.fetcher_generation += 1;
-        if let Some(query_cache) = &mut self.query_cache {
-            let owner_changed = query_cache.set_token(&self.state.token, !fetch_failed);
-            self.query_cache_owner_changed(owner_changed);
+        self.set_query_cache_token(!fetch_failed);
+        if self.query_cache.is_some() {
             self.unpublished_results |= self.on_query_result_changes(BTreeSet::new());
         }
     }
@@ -1164,10 +1221,31 @@ impl BaseConvexClient {
         self.on_query_cache_owner_change = Some(callback);
     }
 
-    fn query_cache_owner_changed(&self, owner_changed: bool) {
+    /// Tells the query cache that the client now uses `self.state.token`.
+    /// `signed_in` and the returned value are as in [`QueryCache::set_token`].
+    fn set_query_cache_token(&mut self, signed_in: bool) -> bool {
+        let token = &self.state.token;
+        if let Some(unread) = &mut self.unread_query_cache {
+            if let Some(query_cache) = unread.replace_for(token, signed_in) {
+                self.query_cache = Some(query_cache);
+                self.unread_query_cache = None;
+            }
+        }
+        let Some(query_cache) = &mut self.query_cache else {
+            return false;
+        };
+        let owner_changed = query_cache.set_token(token, signed_in);
         if let (true, Some(callback)) = (owner_changed, &self.on_query_cache_owner_change) {
             callback();
         }
+        owner_changed
+    }
+
+    /// Whether the query cache has restored results to show.
+    fn has_restored_results(&self) -> bool {
+        self.query_cache
+            .as_ref()
+            .is_some_and(QueryCache::has_restored)
     }
 
     fn record_cached_queries(&mut self, query_ids: &BTreeSet<QueryId>, ts: u64) {
@@ -1243,11 +1321,10 @@ impl BaseConvexClient {
         // shown: it deleted the previous owner's, or brought back the ones
         // `reject_token` hid.
         let mut restored_values_changed = false;
-        if let (Some(query_cache), Some(token_fetched)) = (&mut self.query_cache, token_fetched) {
-            let had_restored = query_cache.has_restored();
-            let owner_changed = query_cache.set_token(&self.state.token, token_fetched);
-            restored_values_changed = owner_changed || query_cache.has_restored() != had_restored;
-            self.query_cache_owner_changed(owner_changed);
+        if let Some(token_fetched) = token_fetched {
+            let had_restored = self.has_restored_results();
+            let owner_changed = self.set_query_cache_token(token_fetched);
+            restored_values_changed = owner_changed || self.has_restored_results() != had_restored;
         }
         // Roll back the optimistic updates of mutations that failed rather
         // than being resent.
@@ -2460,6 +2537,19 @@ mod tests {
         client.take_query_cache_snapshot().unwrap()
     }
 
+    /// A snapshot of alice's results: 1 for `counter:get`, 5 for `other:get`.
+    async fn cache_two_queries_for_alice() -> Vec<u8> {
+        let mut client = client_with_query_cache(None);
+        client.set_auth_fetcher(signed_in_as("alice")).await;
+        client.subscribe("other:get".parse().unwrap(), BTreeMap::new());
+        let other_id = counter_query_id(&client);
+        server_sends(&mut client, query_updated(other_id, 5.0));
+        subscribe_to_counter(&mut client);
+        let counter_id = other_query_id(&client, other_id);
+        server_sends(&mut client, query_updated(counter_id, 1.0));
+        client.take_query_cache_snapshot().unwrap()
+    }
+
     fn subscribe_to_counter(client: &mut BaseConvexClient) -> SubscriberId {
         client.subscribe("counter:get".parse().unwrap(), BTreeMap::new())
     }
@@ -2625,16 +2715,7 @@ mod tests {
     #[tokio::test]
     async fn test_rejected_token_keeps_results_of_queries_not_subscribed() {
         // In an earlier run, Alice's results for two queries were saved.
-        let mut client = client_with_query_cache(None);
-        client.set_auth_fetcher(signed_in_as("alice")).await;
-        let other: UdfPath = "other:get".parse().unwrap();
-        client.subscribe(other.clone(), BTreeMap::new());
-        let other_id = counter_query_id(&client);
-        server_sends(&mut client, query_updated(other_id, 5.0));
-        subscribe_to_counter(&mut client);
-        let counter_id = other_query_id(&client, other_id);
-        server_sends(&mut client, query_updated(counter_id, 1.0));
-        let saved = client.take_query_cache_snapshot().unwrap();
+        let saved = cache_two_queries_for_alice().await;
 
         // This run subscribes to the counter only. Alice's token expires,
         // and the reconnect refreshes it.
@@ -2648,7 +2729,7 @@ mod tests {
         let saved = client.take_query_cache_snapshot().unwrap();
 
         let mut next_run = client_with_query_cache(Some(&saved));
-        let subscriber_id = next_run.subscribe(other, BTreeMap::new());
+        let subscriber_id = next_run.subscribe("other:get".parse().unwrap(), BTreeMap::new());
         assert_eq!(
             next_run.latest_results().get(&subscriber_id),
             Some(&FunctionResult::Value(5.0.into()))
@@ -2911,6 +2992,91 @@ mod tests {
             next_run.latest_results().get(&subscriber_id),
             Some(&FunctionResult::Value(1.0.into()))
         );
+    }
+
+    #[tokio::test]
+    async fn test_a_snapshot_read_late_gives_way_to_the_servers_answers() {
+        let saved = cache_two_queries_for_alice().await;
+        let mut client = BaseConvexClient::with_unread_query_cache(
+            DEPLOYMENT_URL,
+            DEFAULT_QUERY_CACHE_MAX_BYTES,
+        );
+        client.set_auth_fetcher(signed_in_as("alice")).await;
+        let counter = subscribe_to_counter(&mut client);
+        let counter_id = counter_query_id(&client);
+        // The counter was deleted, so its query fails.
+        let failed = StateModification::QueryFailed {
+            query_id: counter_id,
+            error_message: "no counter".into(),
+            log_lines: LogLinesMessage(vec![]),
+            journal: None,
+            error_data: None,
+        };
+        server_sends(&mut client, failed);
+        let other = client.subscribe("other:get".parse().unwrap(), BTreeMap::new());
+        assert_eq!(client.take_query_cache_snapshot(), None);
+
+        client.restore_query_cache(Some(&saved));
+        let results = client.take_unpublished_results().unwrap();
+        assert_eq!(
+            results.get(&counter),
+            Some(&FunctionResult::ErrorMessage("no counter".into()))
+        );
+        assert_eq!(
+            results.get(&other),
+            Some(&FunctionResult::Value(5.0.into()))
+        );
+        assert!(results.is_cached(&other));
+        // The failed query's old result isn't saved again.
+        let saved = client.take_query_cache_snapshot().unwrap();
+        assert!(!String::from_utf8(saved).unwrap().contains("counter"));
+    }
+
+    #[tokio::test]
+    async fn test_a_snapshot_read_late_shows_when_the_first_fetch_failed() {
+        let saved = cache_counter(signed_in_as("alice"), 1.0).await;
+        let mut client = BaseConvexClient::with_unread_query_cache(
+            DEPLOYMENT_URL,
+            DEFAULT_QUERY_CACHE_MAX_BYTES,
+        );
+        // Offline, so nobody has signed in or out.
+        client.set_auth_fetcher(failing_fetcher()).await;
+        let subscriber_id = subscribe_to_counter(&mut client);
+        client.restore_query_cache(Some(&saved));
+        assert!(client.latest_results().is_cached(&subscriber_id));
+    }
+
+    #[tokio::test]
+    async fn test_a_snapshot_read_after_signing_out_is_ignored() {
+        let saved = cache_counter(signed_in_as("alice"), 1.0).await;
+        let mut client = BaseConvexClient::with_unread_query_cache(
+            DEPLOYMENT_URL,
+            DEFAULT_QUERY_CACHE_MAX_BYTES,
+        );
+        let subscriber_id = subscribe_to_counter(&mut client);
+        client.set_auth_fetcher(None).await;
+        // The snapshot saved now replaces alice's.
+        let replacement = client.take_query_cache_snapshot().unwrap();
+        assert!(!String::from_utf8(replacement).unwrap().contains("counter"));
+        // It was being read while she signed out.
+        client.restore_query_cache(Some(&saved));
+        assert_eq!(client.latest_results().get(&subscriber_id), None);
+        assert_eq!(client.take_query_cache_snapshot(), None);
+    }
+
+    #[tokio::test]
+    async fn test_reconnecting_as_someone_else_replaces_an_unread_snapshot() {
+        let mut client = BaseConvexClient::with_unread_query_cache(
+            DEPLOYMENT_URL,
+            DEFAULT_QUERY_CACHE_MAX_BYTES,
+        );
+        client
+            .set_auth_fetcher(fetcher_refreshing_to(Some("alice"), "bob"))
+            .await;
+        // The snapshot may be alice's, so it's kept.
+        assert_eq!(client.take_query_cache_snapshot(), None);
+        let _ = client.resend_ongoing_queries_mutations().await;
+        assert!(client.take_query_cache_snapshot().is_some());
     }
 
     #[tokio::test]

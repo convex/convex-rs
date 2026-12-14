@@ -314,6 +314,68 @@ impl QueryCache {
     }
 }
 
+/// Stands in for a [`QueryCache`] until the saved snapshot can be read. On iOS,
+/// an app launched before the phone is first unlocked can't read its files.
+///
+/// Meanwhile the client works as it does without a query cache, and the
+/// snapshot is kept because it may hold the current user's results.
+pub(super) struct UnreadQueryCache {
+    deployment_url: String,
+    max_bytes: usize,
+    /// The token of the user who signed in since the client started, if any.
+    signed_in: Option<AuthenticationToken>,
+}
+
+impl UnreadQueryCache {
+    pub(super) fn new(deployment_url: &str, max_bytes: usize) -> Self {
+        Self {
+            deployment_url: deployment_url.to_owned(),
+            max_bytes,
+            signed_in: None,
+        }
+    }
+
+    /// The client is about to use `token`; `signed_in` is as in
+    /// [`QueryCache::set_token`]. If the app signed out, or in as someone
+    /// other than the user before, this returns an empty cache owned by that
+    /// user. Passing `token` to its `set_token` then deletes their results
+    /// from storage, as it would have if the snapshot had been read. Otherwise
+    /// a later run could read the snapshot and show it to someone else.
+    pub(super) fn replace_for(
+        &mut self,
+        token: &AuthenticationToken,
+        signed_in: bool,
+    ) -> Option<QueryCache> {
+        if !signed_in {
+            return None;
+        }
+        let previous_owner = self.signed_in.as_ref().map(owner);
+        let signed_out = matches!(token, AuthenticationToken::None);
+        if !signed_out
+            && previous_owner
+                .as_ref()
+                .is_none_or(|previous| *previous == owner(token))
+        {
+            self.signed_in = Some(token.clone());
+            return None;
+        }
+        let mut cache = QueryCache::new(&self.deployment_url, self.max_bytes, None);
+        cache.owner = previous_owner.flatten();
+        Some(cache)
+    }
+
+    /// The cache restored from `saved`, the snapshot that can be read after
+    /// all, without its results if they aren't those of the user who signed in
+    /// meanwhile.
+    pub(super) fn read(self, saved: Option<&[u8]>) -> QueryCache {
+        let mut cache = QueryCache::new(&self.deployment_url, self.max_bytes, saved);
+        if let Some(token) = &self.signed_in {
+            cache.set_token(token, true);
+        }
+        cache
+    }
+}
+
 /// Who `token` belongs to: its JWT's issuer and subject, which stay the same
 /// when it's refreshed. The JWT isn't verified, since this only decides which
 /// saved results to show. `None` if the user can't be identified.

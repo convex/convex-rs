@@ -27,8 +27,8 @@ pub use sqlite::SqliteQueryCacheStorage;
 /// How often the client saves the query cache, if it changed.
 const SAVE_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The longest the client waits to retry after saves keep failing.
-const MAX_SAVE_BACKOFF: Duration = Duration::from_secs(30);
+/// The longest the client waits to retry after loads or saves keep failing.
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Where a [`ConvexClient`](crate::ConvexClient) keeps its query cache: one
 /// snapshot of bytes, replaced each time the cache changes.
@@ -45,11 +45,21 @@ const MAX_SAVE_BACKOFF: Duration = Duration::from_secs(30);
 ///
 /// The client calls these methods on a blocking thread.
 pub trait QueryCacheStorage: Send + Sync + 'static {
-    /// The last snapshot saved, if any. If this returns an error, the client
-    /// starts with an empty cache and saves over the snapshot.
+    /// The last snapshot saved, if any.
+    ///
+    /// If this returns an error, the client works without a query cache and
+    /// calls this again until it succeeds, waiting up to 30 seconds in
+    /// between. Subscriptions then get the cached results of queries that are
+    /// still loading. On iOS, a file can't be read before the phone is first
+    /// unlocked, though an app can be launched in the background.
     fn load(&self) -> anyhow::Result<Option<Vec<u8>>>;
 
     /// Replace the saved snapshot with `snapshot`.
+    ///
+    /// The client calls this before [`load`](Self::load) has succeeded only if
+    /// the app signed out or in as someone else. The saved results are then a
+    /// previous user's, so replace them even if they can't be read. Otherwise
+    /// a later run that can read them shows them to someone else.
     fn save(&self, snapshot: &[u8]) -> anyhow::Result<()>;
 }
 
@@ -57,28 +67,27 @@ pub trait QueryCacheStorage: Send + Sync + 'static {
 /// a query cache and a task that saves it to `storage`. Also returns the
 /// [`QueryCacheSaver`] that asks that task to save.
 ///
-/// If `load` fails or panics, the cache starts empty and is saved over the
-/// snapshot. A later run might be able to read that snapshot, and would show
-/// its results even if their user signed out during this run.
+/// If `load` fails or panics, the client starts without a cache, and that task
+/// calls it again until it succeeds.
 pub(super) async fn client_with_cache(
     deployment_url: &str,
     max_bytes: usize,
     storage: Arc<dyn QueryCacheStorage>,
     request_sender: mpsc::UnboundedSender<ClientRequest>,
 ) -> (BaseConvexClient, QueryCacheSaver) {
-    let loading = storage.clone();
-    let loaded = match tokio::task::spawn_blocking(move || loading.load()).await {
-        Ok(loaded) => loaded,
-        Err(e) => Err(e.into()),
+    let loaded = load(storage.clone()).await;
+    let unread = loaded.is_err();
+    let mut base_client = match loaded {
+        Ok(saved) => {
+            BaseConvexClient::with_query_cache(deployment_url, saved.as_deref(), max_bytes)
+        },
+        Err(e) => {
+            tracing::warn!(
+                "Failed to load the query cache, so the client works without it for now: {e:?}"
+            );
+            BaseConvexClient::with_unread_query_cache(deployment_url, max_bytes)
+        },
     };
-    let saved = loaded.unwrap_or_else(|e| {
-        tracing::warn!("Failed to load the query cache, so it starts empty: {e:?}");
-        // `QueryCache::new` can't parse an empty snapshot, so it marks the
-        // cache as changed and `save_periodically` saves over the old one.
-        Some(vec![])
-    });
-    let mut base_client =
-        BaseConvexClient::with_query_cache(deployment_url, saved.as_deref(), max_bytes);
     let save_now = Arc::new(Notify::new());
     let owner_changed = save_now.clone();
     base_client.on_query_cache_owner_change(Box::new(move || owner_changed.notify_one()));
@@ -88,8 +97,20 @@ pub(super) async fn client_with_cache(
         request_sender,
         save_now,
         save_requests,
+        unread,
     ));
     (base_client, QueryCacheSaver(save_request_sender))
+}
+
+/// Calls [`QueryCacheStorage::load`] on a blocking thread. A panic in it is
+/// returned as an error.
+async fn load(storage: Arc<dyn QueryCacheStorage>) -> anyhow::Result<Option<Vec<u8>>> {
+    tokio::task::spawn_blocking(move || storage.load()).await?
+}
+
+/// Like [`load`], for [`QueryCacheStorage::save`].
+async fn save(storage: Arc<dyn QueryCacheStorage>, snapshot: Vec<u8>) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || storage.save(&snapshot)).await?
 }
 
 /// Asks the `save_periodically` task of a client's query cache to save.
@@ -111,21 +132,25 @@ impl QueryCacheSaver {
 /// Saves the client's query cache to `storage` whenever it changed, until the
 /// client stops: every [`SAVE_INTERVAL`], and right away when `save_now` is
 /// notified or a [`QueryCacheSaver::save`] arrives on `save_requests`.
+///
+/// `unread` is whether [`load`] failed when the client was created. This then
+/// calls it again until it succeeds, and has the client restore the snapshot.
 async fn save_periodically(
     storage: Arc<dyn QueryCacheStorage>,
     request_sender: mpsc::UnboundedSender<ClientRequest>,
     save_now: Arc<Notify>,
     mut save_requests: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    mut unread: bool,
 ) {
     let mut interval = tokio::time::interval(SAVE_INTERVAL);
     // After a slow save, wait a full interval rather than save again at once
     // to catch up on the ticks it missed.
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut backoff = Backoff::new(SAVE_INTERVAL, MAX_SAVE_BACKOFF);
+    let mut backoff = Backoff::new(SAVE_INTERVAL, MAX_RETRY_BACKOFF);
     // The `QueryCacheSaver::save` calls that the next save attempt answers.
     let mut waiting: Vec<oneshot::Sender<()>> = Vec::new();
-    // Set after the wait that follows a failed save, so the retry isn't held
-    // up by `interval`'s next tick as well.
+    // Set after the wait that follows a failed load or save, so the retry
+    // isn't held up by `interval`'s next tick as well.
     let mut retry = false;
     loop {
         if !std::mem::take(&mut retry) {
@@ -150,48 +175,66 @@ async fn save_periodically(
         let Ok(snapshot) = rx.await else {
             return;
         };
-        let Some(snapshot) = snapshot else {
+        // The client returns a snapshot before the saved one has been read
+        // only to replace it, because the app signed out or in as someone
+        // else.
+        unread &= snapshot.is_none();
+        let saved = match snapshot {
+            Some(snapshot) => save(storage.clone(), snapshot).await,
             // The cache is unchanged since the last save that succeeded.
-            for saved in waiting.drain(..) {
-                let _ = saved.send(());
-            }
-            continue;
-        };
-        let storage = storage.clone();
-        let saved = match tokio::task::spawn_blocking(move || storage.save(&snapshot)).await {
-            Ok(saved) => saved,
-            Err(e) => Err(e.into()),
+            None => Ok(()),
         };
         // Answered after a failed save too, so a caller of
         // `QueryCacheSaver::save` isn't held up while storage keeps failing.
         for saved in waiting.drain(..) {
             let _ = saved.send(());
         }
-        match saved {
-            Ok(()) => backoff.reset(),
+        let failed = match saved {
             Err(e) => {
                 tracing::warn!("Failed to save the query cache: {e:?}");
                 // `take_query_cache_snapshot` returns a snapshot only when
                 // the cache changed, so tell the client this one is unsaved,
-                // and the next tick takes one again.
+                // and the next attempt takes one again.
                 if request_sender
                     .send(ClientRequest::QueryCacheSaveFailed)
                     .is_err()
                 {
                     return;
                 }
-                let delay = backoff.fail(&mut rand::rng());
-                // A change of user or a `QueryCacheSaver::save` ends the
-                // wait, which can be as long as `MAX_SAVE_BACKOFF`, since
-                // storage may have recovered and a signed-out user's results
-                // shouldn't stay in it that long.
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {},
-                    _ = save_now.notified() => {},
-                    Some(saved) = save_requests.recv() => waiting.push(saved),
-                }
-                retry = true;
+                true
             },
+            Ok(()) if unread => match load(storage.clone()).await {
+                Ok(saved) => {
+                    unread = false;
+                    if request_sender
+                        .send(ClientRequest::RestoreQueryCache(saved))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    false
+                },
+                Err(e) => {
+                    tracing::debug!("Failed to load the query cache again: {e:?}");
+                    true
+                },
+            },
+            Ok(()) => false,
+        };
+        if !failed {
+            backoff.reset();
+            continue;
         }
+        let delay = backoff.fail(&mut rand::rng());
+        // A change of user or a `QueryCacheSaver::save` ends the wait, which
+        // can be as long as `MAX_RETRY_BACKOFF`, since storage may have
+        // recovered and a signed-out user's results shouldn't stay in it that
+        // long.
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {},
+            _ = save_now.notified() => {},
+            Some(saved) = save_requests.recv() => waiting.push(saved),
+        }
+        retry = true;
     }
 }

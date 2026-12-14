@@ -608,7 +608,9 @@ impl ConvexClientBuilder {
     /// fit in `max_bytes`, e.g.
     /// [`DEFAULT_QUERY_CACHE_MAX_BYTES`](crate::DEFAULT_QUERY_CACHE_MAX_BYTES),
     /// and saves at most every 500ms. A save that fails is retried, less
-    /// often while it keeps failing.
+    /// often while it keeps failing. So is a failed
+    /// [`QueryCacheStorage::load`], and the client works without a cache until
+    /// it succeeds.
     ///
     /// When the user changes, the client saves right away to delete the
     /// previous user's results from storage.
@@ -1704,26 +1706,110 @@ pub mod tests {
         Ok(())
     }
 
-    /// Storage whose `load` fails, though its snapshot can be saved over.
-    struct UnreadableStorage(Arc<MemoryStorage>);
+    /// How long to wait for the save task to call `load` again, at most
+    /// `MAX_RETRY_BACKOFF` and its jitter after the last time.
+    const LOAD_RETRY: Duration = Duration::from_secs(60);
 
-    impl QueryCacheStorage for UnreadableStorage {
-        fn load(&self) -> anyhow::Result<Option<Vec<u8>>> {
-            anyhow::bail!("database is locked")
-        }
+    #[tokio::test(start_paused = true)]
+    async fn test_results_that_failed_to_load_show_once_they_can_be_read() -> anyhow::Result<()> {
+        let storage = storage_with_cached_value_for(Some(user_jwt("alice"))).await?;
+        storage.set_unreadable(true);
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+        client.set_auth(Some(user_jwt("alice"))).await;
+        let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+        assert_eq!(states.next().await, Some(QueryState::Loading));
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert!(
+            storage.has_cached_value(),
+            "the unread snapshot was saved over"
+        );
 
-        fn save(&self, snapshot: &[u8]) -> anyhow::Result<()> {
-            self.0.save(snapshot)
+        // The phone is unlocked, so the file can be read.
+        storage.set_unreadable(false);
+        assert_eq!(
+            tokio::time::timeout(LOAD_RETRY, states.next()).await?,
+            Some(QueryState::Result(FunctionResult::Value(10.into())))
+        );
+        assert!(states.is_cached());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_results_the_server_sends_before_the_cache_loads_are_cached() -> anyhow::Result<()>
+    {
+        let storage = storage_with_cached_value().await?;
+        storage.set_unreadable(true);
+        let (mut client, mut test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+        let subscription = client.subscribe("getValue2", btreemap! {}).await?;
+        test_protocol.wait_until_n_messages_sent(1).await;
+        let transition = fake_transition(
+            StateVersion::initial(),
+            vec![(subscription.query_id(), 20.into())],
+        );
+        test_protocol.fake_server_response(transition.0).await?;
+        let mut states = subscription.states();
+        let server_result = QueryState::Result(FunctionResult::Value(20.into()));
+        while states.next().await != Some(server_result.clone()) {}
+
+        storage.set_unreadable(false);
+        tokio::time::sleep(LOAD_RETRY).await;
+        assert!(!states.is_cached());
+        // The next run has both the result saved earlier and the server's.
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage)).await?;
+        for (query, value) in [("getValue1", 10), ("getValue2", 20)] {
+            let mut states = client.subscribe(query, btreemap! {}).await?.states();
+            assert_eq!(
+                states.next().await,
+                Some(QueryState::Result(FunctionResult::Value(value.into()))),
+                "{query}"
+            );
         }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_results_that_failed_to_load_never_show_to_someone_else() -> anyhow::Result<()> {
+        let storage = storage_with_cached_value_for(Some(user_jwt("alice"))).await?;
+        storage.set_unreadable(true);
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+        // Nobody knows yet that the snapshot isn't bob's.
+        client.set_auth(Some(user_jwt("bob"))).await;
+        assert!(storage.has_cached_value());
+        let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+        assert_eq!(states.next().await, Some(QueryState::Loading));
+
+        storage.set_unreadable(false);
+        assert!(tokio::time::timeout(LOAD_RETRY, states.next())
+            .await
+            .is_err());
+        assert!(!storage.has_cached_value());
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_signing_out_deletes_results_that_failed_to_load() -> anyhow::Result<()> {
         let storage = storage_with_cached_value().await?;
-        let unreadable = Arc::new(UnreadableStorage(storage.clone()));
+        storage.set_unreadable(true);
         let (mut client, _test_protocol) =
-            ConvexClient::with_test_protocol_and_query_cache(Some(unreadable)).await?;
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
         client.set_auth(None).await;
+        assert!(!storage.has_cached_value());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_changing_user_deletes_results_that_failed_to_load() -> anyhow::Result<()> {
+        let storage = storage_with_cached_value_for(Some(user_jwt("alice"))).await?;
+        storage.set_unreadable(true);
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+        client.set_auth(Some(user_jwt("alice"))).await;
+        assert!(storage.has_cached_value());
+        client.set_auth(Some(user_jwt("bob"))).await;
         assert!(!storage.has_cached_value());
         Ok(())
     }
@@ -1784,9 +1870,17 @@ pub mod tests {
     struct MemoryStorage {
         snapshot: parking_lot::Mutex<Option<Vec<u8>>>,
         failing_saves: std::sync::atomic::AtomicUsize,
+        unreadable: std::sync::atomic::AtomicBool,
     }
 
     impl MemoryStorage {
+        /// Sets whether `load` fails. Saves still work, as replacing a file
+        /// does when its contents can't be read.
+        fn set_unreadable(&self, unreadable: bool) {
+            self.unreadable
+                .store(unreadable, std::sync::atomic::Ordering::SeqCst);
+        }
+
         /// Whether the saved snapshot has a result for the query `getValue1`.
         fn has_cached_value(&self) -> bool {
             let snapshot = self.snapshot.lock().clone().unwrap_or_default();
@@ -1796,6 +1890,10 @@ pub mod tests {
 
     impl QueryCacheStorage for MemoryStorage {
         fn load(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            anyhow::ensure!(
+                !self.unreadable.load(std::sync::atomic::Ordering::SeqCst),
+                "file is locked"
+            );
             Ok(self.snapshot.lock().clone())
         }
 
@@ -1937,7 +2035,7 @@ pub mod tests {
 
         // Alice signs in, and saving the deletion of the anonymous user's
         // result keeps failing until the save task waits up to
-        // `MAX_SAVE_BACKOFF` between attempts.
+        // `MAX_RETRY_BACKOFF` between attempts.
         storage
             .failing_saves
             .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);

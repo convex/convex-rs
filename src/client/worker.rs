@@ -63,6 +63,9 @@ pub enum ClientRequest {
     /// to `BaseConvexClient` or replaced by a later one.
     Authenticate(Option<AuthTokenFetcher>, Option<oneshot::Sender<()>>),
     TakeQueryCacheSnapshot(oneshot::Sender<Option<Vec<u8>>>),
+    /// The snapshot that `QueryCacheStorage::load` couldn't read when the
+    /// client started.
+    RestoreQueryCache(Option<Vec<u8>>),
     /// The last snapshot taken couldn't be saved.
     QueryCacheSaveFailed,
 }
@@ -361,6 +364,10 @@ async fn handle_client_request(
         },
         ClientRequest::TakeQueryCacheSnapshot(tx) => {
             let _ = tx.send(base_client.take_query_cache_snapshot());
+        },
+        ClientRequest::RestoreQueryCache(saved) => {
+            base_client.restore_query_cache(saved.as_deref());
+            publish(base_client.take_unpublished_results(), watch_sender);
         },
         ClientRequest::QueryCacheSaveFailed => base_client.query_cache_save_failed(),
     }
