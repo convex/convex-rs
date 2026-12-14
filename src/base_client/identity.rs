@@ -76,6 +76,13 @@ pub(super) fn is_same_identity(
     owner(token).is_some() && claims == refreshed_claims
 }
 
+/// Whether `token` and `next` belong to the same user, or are both no token.
+/// `false` if it's unclear.
+pub(super) fn is_same_user(token: &AuthenticationToken, next: &AuthenticationToken) -> bool {
+    let user = owner(token);
+    user.is_some() && user == owner(next)
+}
+
 /// Whether `token` belongs to a user and `next` to someone else or to nobody.
 /// `false` if it's unclear.
 pub(super) fn is_someone_else(token: &AuthenticationToken, next: &AuthenticationToken) -> bool {

@@ -53,6 +53,7 @@ use request_manager::{
 mod identity;
 use identity::{
     is_same_identity,
+    is_same_user,
     is_someone_else,
 };
 mod query_result;
@@ -179,6 +180,10 @@ struct LocalSyncState {
     fetcher_generation: u64,
     /// The token the client last authenticated with.
     token: AuthenticationToken,
+    /// The identity version since which every token the client sent on this
+    /// connection belonged to the user of `token`. The server's results for
+    /// any of those tokens are that user's.
+    user_since: IdentityVersion,
     /// The last token fetched, or none once the app signed out. Unlike
     /// `token`, it stays the same when a fetch fails, because the user may
     /// still be signed in.
@@ -288,9 +293,12 @@ impl LocalSyncState {
     }
 
     fn authenticate(&mut self, token: AuthenticationToken) -> ClientMessage {
-        self.token = token.clone();
         let base_version = self.identity_version;
         self.identity_version.incr();
+        if !is_same_user(&self.token, &token) {
+            self.user_since = self.identity_version;
+        }
+        self.token = token.clone();
         ClientMessage::Authenticate {
             base_version,
             token,
@@ -347,6 +355,7 @@ impl LocalSyncState {
             }
             self.token = token;
         }
+        self.user_since = self.identity_version;
 
         let mut modifications = Vec::new();
         for local_query in self.query_set.values() {
@@ -697,7 +706,7 @@ impl BaseConvexClient {
         }
         self.query_cache = Some(query_cache);
         let version = self.remote_query_set.version;
-        if version != StateVersion::initial() && version.identity == self.state.identity_version {
+        if version != StateVersion::initial() && version.identity >= self.state.user_since {
             self.record_cached_queries(&answered, version.ts.into());
         }
         self.unpublished_results |= self.on_query_result_changes(BTreeSet::new());
@@ -1085,10 +1094,12 @@ impl BaseConvexClient {
                     })
                     .collect();
                 self.remote_query_set.transition(message)?;
-                // Results sent before the server switched to the current
-                // identity may belong to someone else, so they aren't cached.
-                // They still replace restored values.
-                if end_version.identity == self.state.identity_version {
+                // Results sent before the server switched to a token of the
+                // current user may belong to someone else, so they aren't
+                // cached. They still replace restored values. Those for an
+                // earlier token of the same user are cached, because the
+                // server doesn't send them again if they stay the same.
+                if end_version.identity >= self.state.user_since {
                     self.remote_query_set.hidden = false;
                     let latest_results = &mut self.state.latest_results;
                     latest_results.user_changes_of_results = latest_results.user_changes;
@@ -3506,6 +3517,32 @@ mod tests {
             Some(&FunctionResult::Value(20.0.into()))
         );
         assert_eq!(user_changes(&client), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn test_results_for_the_users_previous_token_are_cached() {
+        let saved = cache_counter(signed_in_as("alice"), 1.0).await;
+        let mut client = client_with_query_cache(Some(&saved));
+        client.set_auth_fetcher(signed_in_as("alice")).await;
+        let _ = subscribe_to_counter(&mut client);
+        let query_id = counter_query_id(&client);
+        let first_token = client.state.identity_version;
+        // Her auth provider passes her token to `onIdToken` right after she
+        // signs in, so the mobile SDKs set it again. The server answers the
+        // first token, and then sends nothing for the second, because the
+        // result is the same.
+        client.set_auth_fetcher(signed_in_as("alice")).await;
+        server_sends_as(&mut client, first_token, vec![query_updated(query_id, 2.0)]);
+        let saved = client
+            .take_query_cache_snapshot()
+            .expect("the server's result wasn't cached");
+
+        let mut next_run = client_with_query_cache(Some(&saved));
+        let subscriber_id = subscribe_to_counter(&mut next_run);
+        assert_eq!(
+            next_run.latest_results().get(&subscriber_id),
+            Some(&FunctionResult::Value(2.0.into()))
+        );
     }
 
     #[tokio::test]
