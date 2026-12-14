@@ -715,7 +715,11 @@ mod tests {
         RejectToken,
         AcceptToken,
         Save,
+        /// Storage fails to write the snapshot.
+        SaveFailed,
         Restart,
+        /// The app is killed before its last changes are saved.
+        RestartWithoutSaving,
     }
 
     fn cache_op() -> impl Strategy<Value = CacheOp> {
@@ -735,7 +739,9 @@ mod tests {
             1 => Just(CacheOp::RejectToken),
             1 => Just(CacheOp::AcceptToken),
             2 => Just(CacheOp::Save),
+            1 => Just(CacheOp::SaveFailed),
             1 => Just(CacheOp::Restart),
+            1 => Just(CacheOp::RestartWithoutSaving),
         ]
     }
 
@@ -810,15 +816,22 @@ mod tests {
             }
         }
 
-        fn save(&mut self, cache: &mut QueryCache) {
+        /// Takes the cache's snapshot, which must hold its latest changes.
+        fn snapshot(&mut self, cache: &mut QueryCache) -> Option<Vec<u8>> {
             let snapshot = cache.snapshot();
             assert_eq!(snapshot.is_some(), self.changed);
-            let Some(snapshot) = snapshot else {
+            if let Some(snapshot) = &snapshot {
+                let (snapshot_owner, snapshot_queries) = snapshot_state(snapshot);
+                assert_eq!(snapshot_owner, self.owner);
+                assert_eq!(snapshot_queries, self.queries);
+            }
+            snapshot
+        }
+
+        fn save(&mut self, cache: &mut QueryCache) {
+            let Some(snapshot) = self.snapshot(cache) else {
                 return;
             };
-            let (snapshot_owner, snapshot_queries) = snapshot_state(&snapshot);
-            assert_eq!(snapshot_owner, self.owner);
-            assert_eq!(snapshot_queries, self.queries);
             self.saved = Some(snapshot);
             self.saved_owner = Some(self.owner.clone());
             self.saved_queries = self.queries.clone();
@@ -826,7 +839,6 @@ mod tests {
         }
 
         fn restart(&mut self, cache: &mut QueryCache) {
-            self.save(cache);
             *cache = QueryCache::new(
                 DEPLOYMENT_URL,
                 DEFAULT_QUERY_CACHE_MAX_BYTES,
@@ -889,7 +901,16 @@ mod tests {
                     }
                 },
                 CacheOp::Save => self.save(cache),
-                CacheOp::Restart => self.restart(cache),
+                CacheOp::SaveFailed => {
+                    if self.snapshot(cache).is_some() {
+                        cache.save_failed();
+                    }
+                },
+                CacheOp::Restart => {
+                    self.save(cache);
+                    self.restart(cache);
+                },
+                CacheOp::RestartWithoutSaving => self.restart(cache),
             }
             self.assert_matches(cache);
         }
