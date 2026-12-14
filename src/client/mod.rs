@@ -649,7 +649,7 @@ impl ConvexClientBuilder {
     /// # async fn example() -> anyhow::Result<()> {
     /// # use std::sync::Arc;
     /// # use convex::{ConvexClientBuilder, SqliteQueryCacheStorage, DEFAULT_QUERY_CACHE_MAX_BYTES};
-    /// let storage = SqliteQueryCacheStorage::open("query-cache.sqlite")?;
+    /// let storage = SqliteQueryCacheStorage::new("query-cache.sqlite")?;
     /// let client = ConvexClientBuilder::new("https://cool-music-123.convex.cloud")
     ///     .with_query_cache(Arc::new(storage), DEFAULT_QUERY_CACHE_MAX_BYTES)
     ///     .build()

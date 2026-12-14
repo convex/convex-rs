@@ -1,6 +1,12 @@
 //! Keeping the query cache's snapshot in a SQLite database. Compiled only
 //! with the `sqlite` cargo feature.
-use std::path::Path;
+use std::{
+    io::ErrorKind,
+    path::{
+        Path,
+        PathBuf,
+    },
+};
 
 use anyhow::Context;
 use parking_lot::Mutex;
@@ -23,81 +29,144 @@ use super::QueryCacheStorage;
 /// `sqlite-bundled`, which compiles SQLite into the client. Android needs
 /// `sqlite-bundled`, since the NDK has no SQLite to link.
 pub struct SqliteQueryCacheStorage {
-    connection: Mutex<Connection>,
+    path: PathBuf,
+    /// Set by the first `load` or `save` that succeeds.
+    connection: Mutex<Option<Connection>>,
 }
 
 impl SqliteQueryCacheStorage {
-    /// Open the database in the file at `path`, creating it if needed.
+    /// Keep the snapshot in the database file at `path`, which only this
+    /// storage should use.
+    ///
+    /// This doesn't open the file. `load` and `save` do, creating it and its
+    /// directory if needed. The client works without a query cache until
+    /// `load` can open it.
     ///
     /// `path` must name a file. SQLite's `:memory:` and `file:` URI
-    /// filenames are rejected, because this would create a file with that
+    /// filenames are rejected, because `load` would create a file with that
     /// literal name to set its permissions.
-    pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        let path = path.as_ref();
+    pub fn new(path: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        let path = path.into();
         let name = path.to_string_lossy();
         anyhow::ensure!(
             !name.is_empty() && name != ":memory:" && !name.starts_with("file:"),
             "query cache database {path:?} isn't a file path"
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{
-                OpenOptionsExt,
-                PermissionsExt,
-            };
-            // SQLite gives its journal file the database's permissions.
-            let created = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path);
-            match created {
-                // Closing a database file that is already open through SQLite
-                // in this process would release SQLite's locks on it, so
-                // `create_new` doesn't open one that exists.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
-                result => {
-                    result.with_context(|| format!("creating query cache database {path:?}"))?;
-                },
-            }
-            // `mode` only applies to a file this call creates.
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).with_context(
-                || format!("restricting query cache database {path:?} to its owner"),
-            )?;
-        }
-        let connection = Connection::open(path)
-            .with_context(|| format!("opening query cache database {path:?}"))?;
-        connection.pragma_update(None, "synchronous", "FULL")?;
-        connection.pragma_update(None, "secure_delete", "ON")?;
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS query_cache (id INTEGER PRIMARY KEY, snapshot BLOB NOT \
-             NULL)",
-            [],
-        )?;
         Ok(Self {
-            connection: Mutex::new(connection),
+            path,
+            connection: Mutex::new(None),
         })
     }
 }
 
 impl QueryCacheStorage for SqliteQueryCacheStorage {
     fn load(&self) -> anyhow::Result<Option<Vec<u8>>> {
-        Ok(self
-            .connection
-            .lock()
-            .query_row("SELECT snapshot FROM query_cache WHERE id = 0", [], |row| {
-                row.get(0)
-            })
-            .optional()?)
+        let mut connection = self.connection.lock();
+        if let Some(connection) = &*connection {
+            return read_snapshot(connection);
+        }
+        let opened = open_database(&self.path)?;
+        let snapshot = read_snapshot(&opened)?;
+        *connection = Some(opened);
+        Ok(snapshot)
     }
 
     fn save(&self, snapshot: &[u8]) -> anyhow::Result<()> {
-        self.connection.lock().execute(
-            "INSERT OR REPLACE INTO query_cache (id, snapshot) VALUES (0, ?1)",
-            [snapshot],
-        )?;
+        let mut connection = self.connection.lock();
+        if let Some(connection) = &*connection {
+            return write_snapshot(connection, snapshot);
+        }
+        let open_and_write = || {
+            let opened = open_database(&self.path)?;
+            write_snapshot(&opened, snapshot)?;
+            anyhow::Ok(opened)
+        };
+        // The client calls `save` before `load` has succeeded only to replace
+        // a previous user's results, so a file that can't be opened is
+        // deleted rather than left for a later run to read.
+        let opened = open_and_write().or_else(|e| {
+            tracing::warn!(
+                "Deleting the previous user's query cache, which can't be opened: {e:?}"
+            );
+            delete_database(&self.path)?;
+            open_and_write()
+        })?;
+        *connection = Some(opened);
         Ok(())
     }
+}
+
+/// Opens the database in the file at `path`, creating the file and its
+/// directory if needed.
+fn open_database(path: &Path) -> anyhow::Result<Connection> {
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory)
+            .with_context(|| format!("creating query cache directory {directory:?}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{
+            OpenOptionsExt,
+            PermissionsExt,
+        };
+        // SQLite gives its journal file the database's permissions.
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path);
+        match created {
+            // Closing a database file that is already open through SQLite
+            // in this process would release SQLite's locks on it, so
+            // `create_new` doesn't open one that exists.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {},
+            result => {
+                result.with_context(|| format!("creating query cache database {path:?}"))?;
+            },
+        }
+        // `mode` only applies to a file this call creates.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restricting query cache database {path:?} to its owner"))?;
+    }
+    let connection =
+        Connection::open(path).with_context(|| format!("opening query cache database {path:?}"))?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    connection.pragma_update(None, "secure_delete", "ON")?;
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS query_cache (id INTEGER PRIMARY KEY, snapshot BLOB NOT NULL)",
+        [],
+    )?;
+    Ok(connection)
+}
+
+/// Deletes the database file at `path` and the journal that SQLite leaves next
+/// to it when a save is interrupted. The journal can hold the same results.
+fn delete_database(path: &Path) -> anyhow::Result<()> {
+    let mut journal = path.as_os_str().to_owned();
+    journal.push("-journal");
+    for file in [Path::new(&journal), path] {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {},
+            result => result.with_context(|| format!("deleting {file:?}"))?,
+        }
+    }
+    Ok(())
+}
+
+fn read_snapshot(connection: &Connection) -> anyhow::Result<Option<Vec<u8>>> {
+    Ok(connection
+        .query_row("SELECT snapshot FROM query_cache WHERE id = 0", [], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+fn write_snapshot(connection: &Connection, snapshot: &[u8]) -> anyhow::Result<()> {
+    connection.execute(
+        "INSERT OR REPLACE INTO query_cache (id, snapshot) VALUES (0, ?1)",
+        [snapshot],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -116,7 +185,7 @@ mod tests {
     #[test]
     fn test_replaced_snapshot_is_erased_from_the_file() -> anyhow::Result<()> {
         let path = temp_path("erased");
-        let storage = SqliteQueryCacheStorage::open(&path)?;
+        let storage = SqliteQueryCacheStorage::new(&path)?;
         storage.save("alice's message ".repeat(2000).as_bytes())?;
         storage.save(b"empty")?;
         drop(storage);
@@ -135,7 +204,7 @@ mod tests {
     #[test]
     fn test_sqlite_storage_keeps_the_last_snapshot() -> anyhow::Result<()> {
         let path = temp_path("snapshot");
-        let storage = SqliteQueryCacheStorage::open(&path)?;
+        let storage = SqliteQueryCacheStorage::new(&path)?;
         assert_eq!(storage.load()?, None);
         storage.save(b"one")?;
         storage.save(b"two")?;
@@ -143,7 +212,7 @@ mod tests {
         assert_eq!(mode(&path)?, 0o600);
         drop(storage);
         assert_eq!(
-            SqliteQueryCacheStorage::open(&path)?.load()?,
+            SqliteQueryCacheStorage::new(&path)?.load()?,
             Some(b"two".to_vec())
         );
         std::fs::remove_file(&path)?;
@@ -153,7 +222,7 @@ mod tests {
     #[test]
     fn test_sqlite_storage_rejects_sqlite_special_filenames() {
         for name in ["", ":memory:", "file:query-cache.sqlite?mode=memory"] {
-            assert!(SqliteQueryCacheStorage::open(name).is_err(), "{name:?}");
+            assert!(SqliteQueryCacheStorage::new(name).is_err(), "{name:?}");
             assert!(!Path::new(name).exists(), "{name:?} was created");
         }
     }
@@ -166,9 +235,47 @@ mod tests {
         std::fs::write(&path, b"")?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
 
-        let storage = SqliteQueryCacheStorage::open(&path)?;
+        SqliteQueryCacheStorage::new(&path)?.load()?;
         assert_eq!(mode(&path)?, 0o600);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_sqlite_storage_reads_a_file_that_could_not_be_opened_before() -> anyhow::Result<()> {
+        let directory = temp_path("directory");
+        let path = directory.join("query-cache.sqlite");
+        SqliteQueryCacheStorage::new(&path)?.save(b"one")?;
+        // Move the directory away, and put a file in its place so `load`
+        // can't create another one.
+        let moved = temp_path("moved-directory");
+        std::fs::rename(&directory, &moved)?;
+        std::fs::write(&directory, b"")?;
+
+        let storage = SqliteQueryCacheStorage::new(&path)?;
+        assert!(storage.load().is_err());
+        std::fs::remove_file(&directory)?;
+        std::fs::rename(&moved, &directory)?;
+        assert_eq!(storage.load()?, Some(b"one".to_vec()));
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_sqlite_storage_deletes_a_file_it_cannot_open_only_to_save() -> anyhow::Result<()> {
+        let path = temp_path("unopenable");
+        let not_a_database = [0xff; 4096];
+        std::fs::write(&path, not_a_database)?;
+        let storage = SqliteQueryCacheStorage::new(&path)?;
+        assert!(storage.load().is_err());
+        assert_eq!(std::fs::read(&path)?, not_a_database);
+
+        storage.save(b"one")?;
         drop(storage);
+        assert_eq!(
+            SqliteQueryCacheStorage::new(&path)?.load()?,
+            Some(b"one".to_vec())
+        );
         std::fs::remove_file(&path)?;
         Ok(())
     }
