@@ -12,6 +12,7 @@ use anyhow::Context;
 use parking_lot::Mutex;
 use rusqlite::{
     Connection,
+    ErrorCode,
     OptionalExtension,
 };
 
@@ -40,7 +41,8 @@ impl SqliteQueryCacheStorage {
     ///
     /// This doesn't open the file. `load` and `save` do, creating it and its
     /// directory if needed. The client works without a query cache until
-    /// `load` can open it.
+    /// `load` can open it. If the file is damaged or isn't a database, `load`
+    /// deletes it and creates another.
     ///
     /// `path` must name a file. SQLite's `:memory:` and `file:` URI
     /// filenames are rejected, because `load` would create a file with that
@@ -65,8 +67,19 @@ impl QueryCacheStorage for SqliteQueryCacheStorage {
         if let Some(connection) = &*connection {
             return read_snapshot(connection);
         }
-        let opened = open_database(&self.path)?;
-        let snapshot = read_snapshot(&opened)?;
+        let open_and_read = || {
+            let opened = open_database(&self.path)?;
+            let snapshot = read_snapshot(&opened)?;
+            anyhow::Ok((opened, snapshot))
+        };
+        let (opened, snapshot) = open_and_read().or_else(|e| {
+            if !is_damaged(&e) {
+                return Err(e);
+            }
+            tracing::warn!("Deleting the query cache, because its database is damaged: {e:?}");
+            delete_database(&self.path)?;
+            open_and_read()
+        })?;
         *connection = Some(opened);
         Ok(snapshot)
     }
@@ -137,6 +150,19 @@ fn open_database(path: &Path) -> anyhow::Result<Connection> {
         [],
     )?;
     Ok(connection)
+}
+
+/// Whether SQLite could read the database file, but its contents are damaged
+/// or not a database. A later `load` would then fail too, unlike when the file
+/// can't be opened or read for now.
+fn is_damaged(error: &anyhow::Error) -> bool {
+    let code = error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code);
+    matches!(
+        code,
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    )
 }
 
 /// Deletes the database file at `path` and the journal that SQLite leaves next
@@ -262,13 +288,15 @@ mod tests {
     }
 
     #[test]
-    fn test_sqlite_storage_deletes_a_file_it_cannot_open_only_to_save() -> anyhow::Result<()> {
-        let path = temp_path("unopenable");
-        let not_a_database = [0xff; 4096];
-        std::fs::write(&path, not_a_database)?;
+    fn test_sqlite_storage_deletes_a_file_it_cannot_read_only_to_save() -> anyhow::Result<()> {
+        let path = temp_path("unreadable");
+        // `load` fails because the table has no `snapshot` column.
+        Connection::open(&path)?
+            .execute("CREATE TABLE query_cache (id INTEGER PRIMARY KEY)", [])?;
+        let file = std::fs::read(&path)?;
         let storage = SqliteQueryCacheStorage::new(&path)?;
         assert!(storage.load().is_err());
-        assert_eq!(std::fs::read(&path)?, not_a_database);
+        assert_eq!(std::fs::read(&path)?, file);
 
         storage.save(b"one")?;
         drop(storage);
@@ -277,6 +305,31 @@ mod tests {
             Some(b"one".to_vec())
         );
         std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_sqlite_storage_replaces_a_damaged_file() -> anyhow::Result<()> {
+        // SQLite finds damage to the header when it opens the file, and damage
+        // to the second page, which holds the table, when it reads the
+        // snapshot.
+        for damaged in [0..100, 4096..8192] {
+            let path = temp_path("damaged");
+            SqliteQueryCacheStorage::new(&path)?.save(b"one")?;
+            let mut file = std::fs::read(&path)?;
+            file[damaged].fill(0xff);
+            std::fs::write(&path, file)?;
+
+            let storage = SqliteQueryCacheStorage::new(&path)?;
+            assert_eq!(storage.load()?, None);
+            storage.save(b"two")?;
+            drop(storage);
+            assert_eq!(
+                SqliteQueryCacheStorage::new(&path)?.load()?,
+                Some(b"two".to_vec())
+            );
+            std::fs::remove_file(&path)?;
+        }
         Ok(())
     }
 }

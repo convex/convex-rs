@@ -52,6 +52,7 @@
   `sqlite-bundled`, which compiles SQLite in, as Android needs. Both are off by
   default. `new` takes a file path and rejects `:memory:` and `file:` URIs. The
   client opens the file when it starts, and works without a cache while it can't.
+  It replaces a damaged database.
 - With a query cache, optimistic updates see a query as loading until the server
   has sent its result, even while subscriptions show a cached one. Their changes
   to that query show once the server has sent it.
