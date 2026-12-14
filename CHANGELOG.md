@@ -52,12 +52,14 @@
   `QueryResults` tell cached results from the server's. The cache holds one
   user's results and deletes them when the app signs out or signs in as someone
   else. Results the server sent that user in this run then go back to loading if
-  the client is disconnected, instead of being shown until it reconnects. With a
-  query cache, `set_auth` and `set_auth_callback(None)` return
-  after the deletion has been saved to storage, or one save of it has failed, so
-  await them before dropping the client. If the storage can't be read when the
-  client starts, the client works without a cache and restores it once it can.
-  `DEFAULT_QUERY_CACHE_MAX_BYTES` is 2 MB.
+  the client is disconnected, instead of being shown until it reconnects.
+  `QueryStateStream::user_changed()` tells whether a query went back to loading
+  because its last result is a previous user's. With a query cache, `set_auth`
+  and `set_auth_callback(None)` return after the deletion has been saved to
+  storage, or one save of it has failed, so await them before dropping the
+  client. If the storage can't be read when the client starts, the client works
+  without a cache and restores it once it can. `DEFAULT_QUERY_CACHE_MAX_BYTES`
+  is 2 MB.
 - `SqliteQueryCacheStorage` keeps the query cache in a SQLite file. It needs the
   new `sqlite` cargo feature, which links the system's SQLite, or
   `sqlite-bundled`, which compiles SQLite in, as Android needs. Both are off by

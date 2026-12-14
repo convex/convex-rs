@@ -275,6 +275,7 @@ async fn handle_client_request(
                 current: latest_results.get(&subscriber_id).cloned(),
                 yield_initial: true,
                 current_cached_server_ts: cached_server_ts,
+                current_user_changes: latest_results.user_changes,
                 yielded_cached_server_ts: cached_server_ts,
             };
             let _ = tx.send(subscription);

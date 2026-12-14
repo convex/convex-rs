@@ -60,6 +60,8 @@ pub struct QuerySubscription {
     /// The server timestamp of `current`, if it was restored from the query
     /// cache.
     pub(super) current_cached_server_ts: Option<u64>,
+    /// `QueryResults::user_changes` as of `current`.
+    pub(super) current_user_changes: u64,
     /// `current_cached_server_ts` as of the result the
     /// [`Stream`]<[`FunctionResult`]> last yielded, or will yield first.
     pub(super) yielded_cached_server_ts: Option<u64>,
@@ -82,10 +84,11 @@ impl QuerySubscription {
     ///
     /// With a query cache, a result restored from the cache is a different
     /// state than the same result sent by the server, so the stream yields
-    /// again when the server confirms a cached result, and yields
-    /// [`QueryState::Loading`] when a cached result is deleted, as when
-    /// someone else signs in. [`QueryStateStream::is_cached`] tells the two
-    /// apart.
+    /// again when the server confirms a cached result.
+    /// [`QueryStateStream::is_cached`] tells the two apart. The stream yields
+    /// [`QueryState::Loading`] when the client hides a cached result, as when
+    /// the server rejects an expired token, and when someone else's results
+    /// are taken away. [`QueryStateStream::user_changed`] tells those apart.
     ///
     /// ```no_run
     /// # use convex::{ConvexClient, QueryState};
@@ -110,6 +113,7 @@ impl QuerySubscription {
         QueryStateStream {
             subscription: self,
             last_yielded: None,
+            user_changes_at_last_result: None,
         }
     }
 
@@ -124,6 +128,7 @@ impl QuerySubscription {
                 task::Poll::Ready(Some(Ok(map))) => {
                     self.current = map.get(&self.subscriber_id).cloned();
                     self.current_cached_server_ts = map.cached_server_ts(&self.subscriber_id);
+                    self.current_user_changes = map.user_changes;
                     task::Poll::Ready(Some(()))
                 },
                 task::Poll::Ready(None) => task::Poll::Ready(None),
@@ -223,16 +228,31 @@ pub enum QueryState {
 ///
 /// It yields the query's state when first polled and then each change of it,
 /// including from a result back to [`QueryState::Loading`]. It never yields
-/// the same state twice in a row, where a result restored from the query
-/// cache and the same result sent by the server count as different states.
+/// the same state twice in a row, except that with a query cache it yields
+///
+/// - a result again when the server sends the same one that was restored from
+///   the cache, and
+/// - [`QueryState::Loading`] again when the user changes while the query is
+///   already loading, if the stream yielded a result before.
 ///
 /// Like [`QuerySubscription`], it keeps the query subscribed until dropped.
 #[derive(Debug)]
 pub struct QueryStateStream {
     subscription: QuerySubscription,
-    /// The state this stream last yielded, with the server timestamp of a
-    /// result restored from the query cache, or `None` before the first.
-    last_yielded: Option<(QueryState, Option<u64>)>,
+    /// The state this stream last yielded, or `None` before the first.
+    last_yielded: Option<YieldedState>,
+    /// `QueryResults::user_changes` when the query last had a result, or
+    /// `None` if it hasn't had one yet.
+    user_changes_at_last_result: Option<u64>,
+}
+
+/// A state yielded by [`QueryStateStream`], with what the stream's methods say
+/// about it.
+#[derive(Clone, Debug, PartialEq)]
+struct YieldedState {
+    state: QueryState,
+    cached_server_ts: Option<u64>,
+    user_changed: bool,
 }
 impl QueryStateStream {
     /// Returns an identifier for this subscription based on its query and
@@ -244,16 +264,28 @@ impl QueryStateStream {
     /// Yields the subscription's state if it differs from the last one
     /// yielded.
     fn changed_state(&mut self) -> Option<QueryState> {
-        let state = match &self.subscription.current {
-            Some(result) => QueryState::Result(result.clone()),
-            None => QueryState::Loading,
+        let user_changes = self.subscription.current_user_changes;
+        let (state, user_changed) = match &self.subscription.current {
+            Some(result) => {
+                self.user_changes_at_last_result = Some(user_changes);
+                (QueryState::Result(result.clone()), false)
+            },
+            None => (
+                QueryState::Loading,
+                self.user_changes_at_last_result
+                    .is_some_and(|at_last_result| at_last_result != user_changes),
+            ),
         };
-        let state = (state, self.subscription.current_cached_server_ts);
-        if self.last_yielded.as_ref() == Some(&state) {
+        let yielded = YieldedState {
+            state: state.clone(),
+            cached_server_ts: self.subscription.current_cached_server_ts,
+            user_changed,
+        };
+        if self.last_yielded.as_ref() == Some(&yielded) {
             return None;
         }
-        self.last_yielded = Some(state.clone());
-        Some(state.0)
+        self.last_yielded = Some(yielded);
+        Some(state)
     }
 
     /// Whether the state this stream last yielded is a result restored from
@@ -271,9 +303,26 @@ impl QueryStateStream {
     /// nanoseconds since the Unix epoch, at which the server last sent it.
     pub fn cached_server_ts(&self) -> Option<u64> {
         match &self.last_yielded {
-            Some((_, cached_server_ts)) => *cached_server_ts,
+            Some(yielded) => yielded.cached_server_ts,
             None => self.subscription.current_cached_server_ts,
         }
+    }
+
+    /// Whether this stream last yielded [`QueryState::Loading`] because the
+    /// signed-in user signed out or someone else signed in. The result it
+    /// yielded before is then the previous user's, and the app has to stop
+    /// showing it.
+    ///
+    /// If the query is loading for another reason, such as an optimistic
+    /// update or an expired token, this is `false` and the app can keep
+    /// showing the last result until the stream yields the next one.
+    ///
+    /// Always `false` without a query cache, where a query keeps the previous
+    /// user's result until the server sends the new user's.
+    pub fn user_changed(&self) -> bool {
+        self.last_yielded
+            .as_ref()
+            .is_some_and(|yielded| yielded.user_changed)
     }
 }
 impl Stream for QueryStateStream {

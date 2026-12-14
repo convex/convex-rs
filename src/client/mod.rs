@@ -750,6 +750,7 @@ pub mod tests {
         },
         value::Value,
         QueryState,
+        QueryStateStream,
         QuerySubscription,
     };
 
@@ -959,6 +960,7 @@ pub mod tests {
                 .await
         });
         assert_eq!(states.next().await, Some(QueryState::Loading));
+        assert!(!states.user_changed());
 
         let (transition, version) = fake_transition(version, vec![(query_id, 11.into())]);
         test_protocol
@@ -2157,6 +2159,7 @@ pub mod tests {
             Some(QueryState::Loading)
         );
         assert!(!states.is_cached());
+        assert!(!states.user_changed(), "nobody was signed in before bob");
 
         // A stream of results has nothing to yield for the deletion, so the
         // last result it yielded is still the cached one.
@@ -2169,6 +2172,104 @@ pub mod tests {
             results.is_cached(),
             "a deleted cached result reads as confirmed by the server"
         );
+        Ok(())
+    }
+
+    /// The next state `states` yields, or `None` if it yields none for a
+    /// while.
+    async fn state_within_200ms(states: &mut QueryStateStream) -> Option<QueryState> {
+        tokio::time::timeout(Duration::from_millis(200), states.next())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_states_yield_loading_again_if_the_user_changes_while_loading(
+    ) -> anyhow::Result<()> {
+        let storage = storage_with_cached_value_for(Some(user_jwt("alice"))).await?;
+        let (mut client, mut test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage)).await?;
+        client.set_auth(Some(user_jwt("alice"))).await;
+        let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+        let mut empty_states = client.subscribe("getValue2", btreemap! {}).await?.states();
+        let cached = QueryState::Result(FunctionResult::Value(10.into()));
+        assert_eq!(state_within_200ms(&mut states).await, Some(cached));
+        assert_eq!(
+            state_within_200ms(&mut empty_states).await,
+            Some(QueryState::Loading)
+        );
+
+        // The server rejects alice's token, and the client keeps her results
+        // because she may sign in again. An app can go on showing them.
+        test_protocol
+            .fake_server_response(ServerMessage::AuthError {
+                error_message: "token expired".into(),
+                base_version: None,
+                auth_update_attempted: None,
+            })
+            .await?;
+        assert_eq!(
+            state_within_200ms(&mut states).await,
+            Some(QueryState::Loading)
+        );
+        assert!(!states.user_changed());
+
+        // Then she signs out, so an app has to stop showing them.
+        client.set_auth(None).await;
+        assert_eq!(
+            state_within_200ms(&mut states).await,
+            Some(QueryState::Loading)
+        );
+        assert!(states.user_changed());
+
+        // There's nothing more to say about her results if bob signs in, and
+        // the other stream never had one of hers.
+        client.set_auth(Some(user_jwt("bob"))).await;
+        assert_eq!(state_within_200ms(&mut states).await, None);
+        assert_eq!(state_within_200ms(&mut empty_states).await, None);
+        assert!(!empty_states.user_changed());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_states_say_the_user_changed_once_their_results_are_taken_away(
+    ) -> anyhow::Result<()> {
+        let (mut client, mut test_protocol) = ConvexClient::with_test_protocol_and_query_cache(
+            Some(Arc::new(MemoryStorage::default())),
+        )
+        .await?;
+        client.set_auth(Some(user_jwt("alice"))).await;
+        let subscription = client.subscribe("getValue1", btreemap! {}).await?;
+        let query_id = subscription.query_id();
+        let mut states = subscription.states();
+        assert_eq!(
+            state_within_200ms(&mut states).await,
+            Some(QueryState::Loading)
+        );
+        let transition = fake_transition(StateVersion::initial(), vec![(query_id, 10.into())]).0;
+        test_protocol.fake_server_response(transition).await?;
+        assert_eq!(
+            state_within_200ms(&mut states).await,
+            Some(QueryState::Result(FunctionResult::Value(10.into())))
+        );
+
+        // Alice signs out, and her result is shown until the server replaces
+        // it.
+        client.set_auth(None).await;
+        assert_eq!(state_within_200ms(&mut states).await, None);
+
+        // The connection is lost first.
+        test_protocol
+            .fake_server_response(ServerMessage::FatalError {
+                error_message: "connection lost".into(),
+            })
+            .await?;
+        assert_eq!(
+            state_within_200ms(&mut states).await,
+            Some(QueryState::Loading)
+        );
+        assert!(states.user_changed());
         Ok(())
     }
 
