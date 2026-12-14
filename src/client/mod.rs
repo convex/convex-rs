@@ -1714,6 +1714,44 @@ pub mod tests {
         Ok(())
     }
 
+    /// Each client opens the file again, as it does after the app restarts.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn test_sqlite_file_keeps_results_until_their_user_signs_out() -> anyhow::Result<()> {
+        use crate::SqliteQueryCacheStorage;
+
+        let path = std::env::temp_dir().join(format!(
+            "convex-query-cache-test-restart-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let open = || anyhow::Ok(Arc::new(SqliteQueryCacheStorage::new(&path)?));
+        let has_cached_value = || {
+            let snapshot = open().unwrap().load().unwrap().unwrap_or_default();
+            String::from_utf8_lossy(&snapshot).contains("getValue1")
+        };
+        cache_value(open()?, Some(user_jwt("alice")), has_cached_value).await?;
+
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(open()?)).await?;
+        let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+        let value = QueryState::Result(FunctionResult::Value(10.into()));
+        assert_eq!(states.next().await, Some(value));
+        assert!(states.is_cached());
+        // `set_auth` returns once the deletion is in the file.
+        client.set_auth(None).await;
+        assert!(!has_cached_value());
+        drop(states);
+        drop(client);
+
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(open()?)).await?;
+        let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+        assert_eq!(states.next().await, Some(QueryState::Loading));
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
     /// How long to wait for the save task to call `load` again, at most
     /// `MAX_RETRY_BACKOFF` and its jitter after the last time.
     const LOAD_RETRY: Duration = Duration::from_secs(60);
@@ -1934,8 +1972,19 @@ pub mod tests {
         token: Option<String>,
     ) -> anyhow::Result<Arc<MemoryStorage>> {
         let storage = Arc::new(MemoryStorage::default());
+        cache_value(storage.clone(), token, || storage.has_cached_value()).await?;
+        Ok(storage)
+    }
+
+    /// Runs a client that uses `token` and gets a result for `getValue1`, until
+    /// `is_saved` returns true.
+    async fn cache_value(
+        storage: Arc<dyn QueryCacheStorage>,
+        token: Option<String>,
+        is_saved: impl Fn() -> bool,
+    ) -> anyhow::Result<()> {
         let (mut client, mut test_protocol) =
-            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage)).await?;
         let signed_in = token.is_some();
         if signed_in {
             client.set_auth(token).await;
@@ -1953,12 +2002,12 @@ pub mod tests {
         test_protocol.fake_server_response(transition).await?;
         subscription.next().await;
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !storage.has_cached_value() {
+            while !is_saved() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?;
-        Ok(storage)
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
