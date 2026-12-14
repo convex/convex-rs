@@ -40,6 +40,8 @@
   returns no token because the user signed out, the previous user's pending
   mutations and actions fail with "Authentication changed before the request
   completed" instead of being sent as the new user.
+- Dropping a `ConvexClient` just as its connection fails no longer leaves a task
+  that uses a whole thread and keeps the tokio runtime from shutting down.
 - `BaseConvexClient::refresh_auth_token` and
   `resend_ongoing_queries_mutations_with_token` split
   `resend_ongoing_queries_mutations` in two, for callers that keep handling
