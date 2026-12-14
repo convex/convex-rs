@@ -62,11 +62,37 @@ pub struct QuerySubscription {
     pub(super) current_cached_server_ts: Option<u64>,
     /// `QueryResults::user_changes` as of `current`.
     pub(super) current_user_changes: u64,
+    /// `QueryResults::user_changes_of_results` as of `current`.
+    pub(super) current_user_changes_of_results: u64,
     /// `current_cached_server_ts` as of the result the
     /// [`Stream`]<[`FunctionResult`]> last yielded, or will yield first.
     pub(super) yielded_cached_server_ts: Option<u64>,
 }
 impl QuerySubscription {
+    /// A subscription that starts with its result in `results`, the latest ones
+    /// before any that `watch` receives.
+    pub(super) fn new(
+        subscriber_id: SubscriberId,
+        request_sender: mpsc::UnboundedSender<ClientRequest>,
+        watch: BroadcastStream<QueryResults>,
+        results: &QueryResults,
+    ) -> Self {
+        let mut subscription = Self {
+            subscriber_id,
+            request_sender,
+            watch,
+            current: None,
+            yield_initial: true,
+            current_cached_server_ts: None,
+            current_user_changes: results.user_changes,
+            current_user_changes_of_results: results.user_changes_of_results,
+            yielded_cached_server_ts: None,
+        };
+        subscription.set_current(results);
+        subscription.yielded_cached_server_ts = subscription.current_cached_server_ts;
+        subscription
+    }
+
     /// Returns an identifier for this subscription based on its query and args.
     /// This identifier can be used to find the result within a
     /// [`QuerySetSubscription`] as returned by [`ConvexClient::watch_all()`]
@@ -113,7 +139,7 @@ impl QuerySubscription {
         QueryStateStream {
             subscription: self,
             last_yielded: None,
-            user_changes_at_last_result: None,
+            user_changes_of_last_result: None,
         }
     }
 
@@ -125,16 +151,22 @@ impl QuerySubscription {
                 // Ok to be lagged (skip intermediate values) - since Convex
                 // only guarantees a newer value than the previous value.
                 task::Poll::Ready(Some(Err(BroadcastStreamRecvError::Lagged(_amt)))) => continue,
-                task::Poll::Ready(Some(Ok(map))) => {
-                    self.current = map.get(&self.subscriber_id).cloned();
-                    self.current_cached_server_ts = map.cached_server_ts(&self.subscriber_id);
-                    self.current_user_changes = map.user_changes;
+                task::Poll::Ready(Some(Ok(results))) => {
+                    self.set_current(&results);
                     task::Poll::Ready(Some(()))
                 },
                 task::Poll::Ready(None) => task::Poll::Ready(None),
                 task::Poll::Pending => task::Poll::Pending,
             };
         }
+    }
+
+    /// Sets `current` to this subscriber's result in `results`.
+    fn set_current(&mut self, results: &QueryResults) {
+        self.current = results.get(&self.subscriber_id).cloned();
+        self.current_cached_server_ts = results.cached_server_ts(&self.subscriber_id);
+        self.current_user_changes = results.user_changes;
+        self.current_user_changes_of_results = results.user_changes_of_results;
     }
 
     /// Whether the result this subscription last yielded, or will yield
@@ -246,9 +278,9 @@ pub struct QueryStateStream {
     subscription: QuerySubscription,
     /// The state this stream last yielded, or `None` before the first.
     last_yielded: Option<YieldedState>,
-    /// `QueryResults::user_changes` when the query last had a result, or
-    /// `None` if it hasn't had one yet.
-    user_changes_at_last_result: Option<u64>,
+    /// `QueryResults::user_changes_of_results` when the query last had a
+    /// result, or `None` if it hasn't had one yet.
+    user_changes_of_last_result: Option<u64>,
 }
 
 /// A state yielded by [`QueryStateStream`], with what the stream's methods say
@@ -269,16 +301,16 @@ impl QueryStateStream {
     /// Yields the subscription's state if it differs from the last one
     /// yielded.
     fn changed_state(&mut self) -> Option<QueryState> {
-        let user_changes = self.subscription.current_user_changes;
         let (state, user_changed) = match &self.subscription.current {
             Some(result) => {
-                self.user_changes_at_last_result = Some(user_changes);
+                self.user_changes_of_last_result =
+                    Some(self.subscription.current_user_changes_of_results);
                 (QueryState::Result(result.clone()), false)
             },
             None => (
                 QueryState::Loading,
-                self.user_changes_at_last_result
-                    .is_some_and(|at_last_result| at_last_result != user_changes),
+                self.user_changes_of_last_result
+                    .is_some_and(|of_result| of_result != self.subscription.current_user_changes),
             ),
         };
         let yielded = YieldedState {
@@ -322,8 +354,9 @@ impl QueryStateStream {
     /// update or an expired token, this is `false` and the app can keep
     /// showing the last result until the stream yields the next one.
     ///
-    /// Always `false` without a query cache, where a query keeps the previous
-    /// user's result until the server sends the new user's.
+    /// Without a query cache, a query keeps the previous user's result until
+    /// the server sends the new user's, so this is only `true` if an
+    /// optimistic update set the query to loading before that.
     pub fn user_changed(&self) -> bool {
         self.last_yielded
             .as_ref()

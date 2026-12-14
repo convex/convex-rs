@@ -266,18 +266,12 @@ async fn handle_client_request(
             if let Some(results) = base_client.take_unpublished_results() {
                 let _ = watch_sender.send(results);
             }
-            let latest_results = base_client.latest_results();
-            let cached_server_ts = latest_results.cached_server_ts(&subscriber_id);
-            let subscription = QuerySubscription {
+            let subscription = QuerySubscription::new(
                 subscriber_id,
                 request_sender,
-                watch: BroadcastStream::new(watch_sender.subscribe()),
-                current: latest_results.get(&subscriber_id).cloned(),
-                yield_initial: true,
-                current_cached_server_ts: cached_server_ts,
-                current_user_changes: latest_results.user_changes,
-                yielded_cached_server_ts: cached_server_ts,
-            };
+                BroadcastStream::new(watch_sender.subscribe()),
+                base_client.latest_results(),
+            );
             let _ = tx.send(subscription);
         },
         ClientRequest::Mutation(mutation, tx) => {

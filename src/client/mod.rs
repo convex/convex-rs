@@ -2329,6 +2329,62 @@ pub mod tests {
         Ok(())
     }
 
+    /// A client whose server sent alice 10 for `getValue1`, with a stream that
+    /// yielded it. Then bob signed in, and the server hasn't answered yet.
+    async fn client_bob_signed_in_to(
+        storage: Option<Arc<dyn QueryCacheStorage>>,
+    ) -> anyhow::Result<(
+        ConvexClient,
+        TestProtocolManager,
+        QueryStateStream,
+        StateVersion,
+    )> {
+        let (mut client, mut test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(storage).await?;
+        client.set_auth(Some(user_jwt("alice"))).await;
+        let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+        assert_eq!(states.next().await, Some(QueryState::Loading));
+        let (transition, version) = fake_transition(
+            StateVersion::initial(),
+            vec![(states.id().query_id(), 10.into())],
+        );
+        test_protocol.fake_server_response(transition).await?;
+        assert_eq!(
+            states.next().await,
+            Some(QueryState::Result(FunctionResult::Value(10.into())))
+        );
+        client.set_auth(Some(user_jwt("bob"))).await;
+        assert_eq!(state_within_200ms(&mut states).await, None);
+        Ok((client, test_protocol, states, version))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_states_say_the_user_changed_if_an_optimistic_update_takes_their_result_away(
+    ) -> anyhow::Result<()> {
+        for storage in [None, Some(Arc::new(MemoryStorage::default()) as _)] {
+            let cached = storage.is_some();
+            let (mut client, _test_protocol, mut states, _) =
+                client_bob_signed_in_to(storage).await?;
+            tokio::spawn(async move {
+                client
+                    .mutation_with_optimistic_update("setValue1", btreemap! {}, |store| {
+                        store.set_query(&"getValue1".parse()?, &btreemap! {}, None);
+                        Ok(())
+                    })
+                    .await
+            });
+            assert_eq!(
+                state_within_200ms(&mut states).await,
+                Some(QueryState::Loading)
+            );
+            assert!(
+                states.user_changed(),
+                "the app would go on showing alice's result to bob; with a cache: {cached}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_first_poll_after_signing_out_doesnt_yield_the_users_result() -> anyhow::Result<()>
     {

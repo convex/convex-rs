@@ -179,6 +179,10 @@ struct LocalSyncState {
     fetcher_generation: u64,
     /// The token the client last authenticated with.
     token: AuthenticationToken,
+    /// The last token fetched, or none once the app signed out. Unlike
+    /// `token`, it stays the same when a fetch fails, because the user may
+    /// still be signed in.
+    signed_in_token: AuthenticationToken,
 }
 
 impl LocalSyncState {
@@ -372,19 +376,6 @@ impl LocalSyncState {
     }
 }
 
-/// Whether [`RemoteQuerySet`] has results of the user who was signed in
-/// before. Always `No` without a query cache.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PreviousUsersResults {
-    No,
-    /// The server is about to replace them with the current user's, so they're
-    /// shown until then.
-    Shown,
-    /// The client was disconnected when the user changed, so it can take long
-    /// until the server replaces them.
-    Hidden,
-}
-
 #[derive(Debug)]
 struct RemoteQuerySet {
     version: StateVersion,
@@ -392,7 +383,11 @@ struct RemoteQuerySet {
     /// The queries whose latest result the server sent on this connection
     /// before any sign-in, so it's nobody's private data.
     answered_signed_out: BTreeSet<QueryId>,
-    previous_users_results: PreviousUsersResults,
+    /// Whether the results are hidden because the user changed before the
+    /// server's first transition on this connection. The server can still send
+    /// the previous user's results, if the client had already queued their
+    /// token.
+    hidden: bool,
 }
 
 impl RemoteQuerySet {
@@ -401,46 +396,27 @@ impl RemoteQuerySet {
             version: StateVersion::initial(),
             remote_query_set: Default::default(),
             answered_signed_out: BTreeSet::new(),
-            previous_users_results: PreviousUsersResults::No,
+            hidden: false,
         }
     }
 
     /// The results to show subscribers.
     fn shown_results(&self) -> impl Iterator<Item = (&QueryId, &FunctionResult)> {
-        let hidden = self.previous_users_results == PreviousUsersResults::Hidden;
+        let hidden = self.hidden;
         self.remote_query_set.iter().filter(move |_| !hidden)
-    }
-
-    /// The signed-in user signed out, or someone else signed in.
-    fn user_changed(&mut self) {
-        if self.version == StateVersion::initial() {
-            // These results are from the previous connection. The server can
-            // still send more of them on this one, if the client has already
-            // queued the previous user's token for it, so those are hidden.
-            self.remote_query_set.clear();
-            self.previous_users_results = PreviousUsersResults::Hidden;
-        } else if self.previous_users_results == PreviousUsersResults::No {
-            self.previous_users_results = PreviousUsersResults::Shown;
-        }
     }
 
     /// Start over at the initial version for a new connection, keeping the
     /// last results of queries matching `keep`. The server resends every
     /// query in its first transition on the new connection, so until then
     /// these stand in rather than the queries appearing to have no result.
-    ///
-    /// A previous user's results are deleted. Returns whether they were shown.
-    fn restart(&mut self, keep: impl Fn(QueryId) -> bool) -> bool {
+    fn restart(&mut self, keep: impl Fn(QueryId) -> bool) {
         self.version = StateVersion::initial();
         self.answered_signed_out.clear();
-        let previous_users_results = self.previous_users_results;
         // The client sends only the current user's token on the new
         // connection.
-        self.previous_users_results = PreviousUsersResults::No;
-        self.remote_query_set.retain(|query_id, _| {
-            previous_users_results == PreviousUsersResults::No && keep(*query_id)
-        });
-        previous_users_results == PreviousUsersResults::Shown
+        self.hidden = false;
+        self.remote_query_set.retain(|query_id, _| keep(*query_id));
     }
 
     fn transition(&mut self, transition: ServerMessage) -> Result<(), ReconnectProtocolReason> {
@@ -666,7 +642,8 @@ impl BaseConvexClient {
     ///
     /// When the user changes, the results the server sent the previous user
     /// are shown only while the server is about to replace them, which it does
-    /// unless the connection is lost.
+    /// unless the connection is lost. Without a query cache they're shown
+    /// until the server replaces them, however long that takes.
     pub fn with_query_cache(deployment_url: &str, saved: Option<&[u8]>, max_bytes: usize) -> Self {
         let mut client = Self::new();
         let mut query_cache = QueryCache::new(deployment_url, max_bytes, saved);
@@ -1029,18 +1006,19 @@ impl BaseConvexClient {
         self.state.auth_fetcher = fetcher;
         self.state.fetcher_generation += 1;
         let user_changes = self.state.latest_results.user_changes;
-        self.set_query_cache_token(!fetch_failed);
+        self.update_signed_in_user(!fetch_failed);
         if self.query_cache.is_some() {
-            let hidden_updates = match self.remote_query_set.previous_users_results {
-                PreviousUsersResults::Hidden => self.previous_users_optimistic_updates(),
-                PreviousUsersResults::Shown | PreviousUsersResults::No => BTreeSet::new(),
+            let hidden_updates = if self.remote_query_set.hidden {
+                self.previous_users_optimistic_updates()
+            } else {
+                BTreeSet::new()
             };
-            // Publishes a new `user_changes` even if no result changed: a
-            // subscriber may still show the previous user's value for a query
-            // that was already loading, e.g. after `reject_token` hid it.
-            self.unpublished_results |= self.on_query_result_changes(hidden_updates)
-                || self.state.latest_results.user_changes != user_changes;
+            self.unpublished_results |= self.on_query_result_changes(hidden_updates);
         }
+        // Publishes a new `user_changes` even if no result changed: a
+        // subscriber may still show the previous user's value for a query that
+        // was already loading, e.g. after `reject_token` hid it.
+        self.unpublished_results |= self.state.latest_results.user_changes != user_changes;
     }
 
     /// The optimistic updates of mutations made before auth last changed.
@@ -1111,7 +1089,9 @@ impl BaseConvexClient {
                 // identity may belong to someone else, so they aren't cached.
                 // They still replace restored values.
                 if end_version.identity == self.state.identity_version {
-                    self.remote_query_set.previous_users_results = PreviousUsersResults::No;
+                    self.remote_query_set.hidden = false;
+                    let latest_results = &mut self.state.latest_results;
+                    latest_results.user_changes_of_results = latest_results.user_changes;
                     // After a sign-in the server reruns every query but sends
                     // only the results that changed, so results it sent
                     // before the sign-in are recorded too. Not those it sent
@@ -1304,9 +1284,11 @@ impl BaseConvexClient {
         self.on_query_cache_owner_change = Some(callback);
     }
 
-    /// Tells the query cache that the client now uses `self.state.token`.
-    /// `signed_in` and the returned value are as in [`QueryCache::set_token`].
-    fn set_query_cache_token(&mut self, signed_in: bool) -> bool {
+    /// The client now uses `self.state.token`. Counts in `user_changes` if the
+    /// signed-in user signed out or someone else signed in, and tells the query
+    /// cache. `signed_in` and the returned value are as in
+    /// [`QueryCache::set_token`]. Without a query cache, this returns `false`.
+    fn update_signed_in_user(&mut self, signed_in: bool) -> bool {
         let token = &self.state.token;
         if let Some(unread) = &mut self.unread_query_cache {
             if let Some(query_cache) = unread.replace_for(token, signed_in) {
@@ -1314,17 +1296,38 @@ impl BaseConvexClient {
                 self.unread_query_cache = None;
             }
         }
-        let Some(query_cache) = &mut self.query_cache else {
-            return false;
-        };
-        let previous_owner_signed_in = query_cache.is_owner_signed_in();
-        let owner_changed = query_cache.set_token(token, signed_in);
+        let mut user_changed = signed_in && is_someone_else(&self.state.signed_in_token, token);
+        let mut owner_changed = false;
+        if let Some(query_cache) = &mut self.query_cache {
+            // The cached results can be those of a user who was signed in when
+            // the app last ran.
+            let previous_owner_signed_in = query_cache.is_owner_signed_in();
+            owner_changed = query_cache.set_token(token, signed_in);
+            user_changed |= owner_changed && previous_owner_signed_in;
+        }
+        if signed_in {
+            self.state.signed_in_token = token.clone();
+        }
         if let (true, Some(callback)) = (owner_changed, &self.on_query_cache_owner_change) {
             callback();
         }
-        if owner_changed && previous_owner_signed_in {
-            self.remote_query_set.user_changed();
-            self.state.latest_results.user_changes += 1;
+        if user_changed {
+            let latest_results = &mut self.state.latest_results;
+            latest_results.user_changes += 1;
+            // The results are from the previous connection, and the client may
+            // stay disconnected for long, so they aren't shown until the server
+            // replaces them.
+            if self.query_cache.is_some()
+                && self.remote_query_set.version == StateVersion::initial()
+            {
+                self.remote_query_set.remote_query_set.clear();
+                self.remote_query_set.hidden = true;
+            }
+            // The caller drops the previous user's optimistic updates too, so
+            // any result shown from here on is the current user's.
+            if self.remote_query_set.hidden {
+                latest_results.user_changes_of_results = latest_results.user_changes;
+            }
         }
         owner_changed
     }
@@ -1415,20 +1418,27 @@ impl BaseConvexClient {
         let user_changes = self.state.latest_results.user_changes;
         if let Some(token_fetched) = token_fetched {
             let had_restored = self.has_restored_results();
-            let owner_changed = self.set_query_cache_token(token_fetched);
+            let owner_changed = self.update_signed_in_user(token_fetched);
             restored_values_changed = owner_changed || self.has_restored_results() != had_restored;
         }
+        let mut user_changed = self.state.latest_results.user_changes != user_changes;
+        if self.query_cache.is_some() {
+            // The user changed on the connection that was lost, so the server
+            // is no longer about to replace the previous user's results.
+            let latest_results = &mut self.state.latest_results;
+            if latest_results.user_changes_of_results != latest_results.user_changes {
+                latest_results.user_changes_of_results = latest_results.user_changes;
+                self.remote_query_set.remote_query_set.clear();
+                user_changed = true;
+            }
+            if user_changed {
+                dropped_updates.extend(self.previous_users_optimistic_updates());
+            }
+        }
+        let hidden = self.remote_query_set.hidden;
         let state = &self.state;
-        let deleted_shown_results = self
-            .remote_query_set
-            .restart(|query_id| state.query_token(query_id).is_some());
-        if deleted_shown_results {
-            self.state.latest_results.user_changes += 1;
-        }
-        let user_changed = self.state.latest_results.user_changes != user_changes;
-        if user_changed {
-            dropped_updates.extend(self.previous_users_optimistic_updates());
-        }
+        self.remote_query_set
+            .restart(|query_id| !hidden && state.query_token(query_id).is_some());
         // Roll back the optimistic updates of mutations that failed rather
         // than being resent.
         let results_changed =
@@ -3111,9 +3121,18 @@ mod tests {
 
     /// Has the server send `modification` to the client's current identity.
     fn server_sends(client: &mut BaseConvexClient, modification: StateModification<Value>) {
+        server_sends_as(client, client.state.identity_version, vec![modification]);
+    }
+
+    /// Has the server send `modifications` after switching to `identity`.
+    fn server_sends_as(
+        client: &mut BaseConvexClient,
+        identity: IdentityVersion,
+        modifications: Vec<StateModification<Value>>,
+    ) {
         let start_version = client.remote_query_set.version;
         let end_version = StateVersion {
-            identity: client.state.identity_version,
+            identity,
             ts: start_version.ts.succ().unwrap(),
             ..start_version
         };
@@ -3121,7 +3140,7 @@ mod tests {
             .receive_message(ServerMessage::Transition {
                 start_version,
                 end_version,
-                modifications: vec![modification],
+                modifications,
                 client_clock_skew: None,
                 server_ts: None,
             })
@@ -3273,23 +3292,12 @@ mod tests {
 
         // The server first runs the query as her, and then signed out.
         let query_id = counter_query_id(&client);
-        let start_version = client.remote_query_set.version;
-        let end_version = StateVersion {
-            identity: alices_identity,
-            ts: start_version.ts.succ().unwrap(),
-            ..start_version
-        };
-        let results = client
-            .receive_message(ServerMessage::Transition {
-                start_version,
-                end_version,
-                modifications: vec![query_updated(query_id, 1.0)],
-                client_clock_skew: None,
-                server_ts: None,
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(results.get(&subscriber_id), None);
+        server_sends_as(
+            &mut client,
+            alices_identity,
+            vec![query_updated(query_id, 1.0)],
+        );
+        assert_eq!(client.latest_results().get(&subscriber_id), None);
         server_sends(&mut client, query_updated(query_id, 2.0));
         assert_eq!(
             client.latest_results().get(&subscriber_id),
@@ -3377,18 +3385,113 @@ mod tests {
         assert_eq!(results.get(&subscriber_id), None);
     }
 
+    /// `user_changes` and `user_changes_of_results`.
+    fn user_changes(client: &BaseConvexClient) -> (u64, u64) {
+        let results = client.latest_results();
+        (results.user_changes, results.user_changes_of_results)
+    }
+
     #[tokio::test]
-    async fn test_user_changes_counts_only_results_taken_away_from_a_user() {
+    async fn test_results_belong_to_the_previous_user_until_the_server_replaces_them() {
+        for mut client in [BaseConvexClient::new(), client_with_query_cache(None)] {
+            let has_query_cache = client.query_cache.is_some();
+            client.set_auth_fetcher(signed_in_as("alice")).await;
+            let subscriber_id = subscribe_to_counter(&mut client);
+            let query_id = counter_query_id(&client);
+            server_sends(&mut client, query_updated(query_id, 1.0));
+            // The same user is signed in after a fetch that fails and after one
+            // that succeeds.
+            client.set_auth_fetcher(failing_fetcher()).await;
+            client.set_auth_fetcher(signed_in_as("alice")).await;
+            assert_eq!(user_changes(&client), (0, 0));
+
+            client.set_auth_fetcher(signed_in_as("bob")).await;
+            assert_eq!(user_changes(&client), (1, 0));
+            client.set_auth_fetcher(signed_in_as("carol")).await;
+            assert_eq!(user_changes(&client), (2, 0));
+            assert!(client.latest_results().get(&subscriber_id).is_some());
+
+            // With a query cache, alice's result is deleted if the connection is
+            // lost first.
+            let _ = client.resend_ongoing_queries_mutations().await;
+            if has_query_cache {
+                assert_eq!(user_changes(&client), (2, 2));
+                assert_eq!(client.latest_results().get(&subscriber_id), None);
+            } else {
+                assert_eq!(user_changes(&client), (2, 0));
+                assert!(client.latest_results().get(&subscriber_id).is_some());
+            }
+            server_sends(&mut client, query_updated(query_id, 2.0));
+            assert_eq!(user_changes(&client), (2, 2));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_an_optimistic_value_set_over_hidden_results_belongs_to_the_current_user() {
         let (mut client, subscriber_id) = client_with_alices_result().await;
-        let user_changes = |client: &BaseConvexClient| client.latest_results().user_changes;
-        assert_eq!(user_changes(&client), 0);
+        let query_id = counter_query_id(&client);
+        // Bob signs in while the client is connecting, so alice's result is
+        // hidden when the server sends it for the token the client had queued.
+        let _ = client.resend_ongoing_queries_mutations().await;
+        let alices_identity = client.state.identity_version;
+        client.set_auth_fetcher(signed_in_as("bob")).await;
+        server_sends_as(
+            &mut client,
+            alices_identity,
+            vec![query_updated(query_id, 1.0)],
+        );
+
+        // Carol then signs in, before the server has switched to bob.
+        client.set_auth_fetcher(signed_in_as("carol")).await;
+        let _mutation = client
+            .mutation_with_optimistic_update(
+                "counter:set".parse().unwrap(),
+                BTreeMap::new(),
+                set_counter(20.0),
+            )
+            .unwrap();
+        assert_eq!(
+            client.latest_results().get(&subscriber_id),
+            Some(&FunctionResult::Value(20.0.into()))
+        );
+        assert_eq!(user_changes(&client), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn test_hidden_results_are_shown_once_the_server_confirms_them() {
+        let (mut client, subscriber_id) = client_with_alices_result().await;
+        let query_id = counter_query_id(&client);
+        let _ = client.resend_ongoing_queries_mutations().await;
+        let alices_identity = client.state.identity_version;
+        client.set_auth_fetcher(signed_in_as("bob")).await;
+        server_sends_as(
+            &mut client,
+            alices_identity,
+            vec![query_updated(query_id, 1.0)],
+        );
+        client.set_auth_fetcher(signed_in_as("carol")).await;
+        assert_eq!(client.latest_results().get(&subscriber_id), None);
+
+        // Carol's result is the same as alice's. The server doesn't send a
+        // result twice on a connection, so it only says that it switched.
+        let carols_identity = client.state.identity_version;
+        server_sends_as(&mut client, carols_identity, vec![]);
+        assert_eq!(
+            client.latest_results().get(&subscriber_id),
+            Some(&FunctionResult::Value(1.0.into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reconnecting_keeps_the_new_users_optimistic_value() {
+        let (mut client, subscriber_id) = client_with_alices_result().await;
         // Losing the connection and refreshing the token take nothing away.
         let _ = client.resend_ongoing_queries_mutations().await;
         client.set_auth_fetcher(signed_in_as("alice")).await;
-        assert_eq!(user_changes(&client), 0);
+        assert_eq!(user_changes(&client), (0, 0));
 
         client.set_auth_fetcher(signed_in_as("bob")).await;
-        assert_eq!(user_changes(&client), 1);
+        assert_eq!(user_changes(&client), (1, 1));
         // This one is bob's, and reconnecting keeps it.
         let _mutation = client
             .mutation_with_optimistic_update(
@@ -3402,7 +3505,7 @@ mod tests {
             client.latest_results().get(&subscriber_id),
             Some(&FunctionResult::Value(20.0.into()))
         );
-        assert_eq!(user_changes(&client), 1);
+        assert_eq!(user_changes(&client), (1, 1));
     }
 
     #[tokio::test]
