@@ -64,6 +64,8 @@ pub struct QuerySubscription {
     pub(super) current_user_changes: u64,
     /// `QueryResults::user_changes_of_results` as of `current`.
     pub(super) current_user_changes_of_results: u64,
+    /// `QueryResults::user_changes` when [`ConvexClient::subscribe`] returned.
+    pub(super) user_changes_when_subscribed: u64,
     /// `current_cached_server_ts` as of the result the
     /// [`Stream`]<[`FunctionResult`]> last yielded, or will yield first.
     pub(super) yielded_cached_server_ts: Option<u64>,
@@ -86,6 +88,7 @@ impl QuerySubscription {
             current_cached_server_ts: None,
             current_user_changes: results.user_changes,
             current_user_changes_of_results: results.user_changes_of_results,
+            user_changes_when_subscribed: results.user_changes,
             yielded_cached_server_ts: None,
         };
         subscription.set_current(results);
@@ -163,7 +166,13 @@ impl QuerySubscription {
 
     /// Sets `current` to this subscriber's result in `results`.
     fn set_current(&mut self, results: &QueryResults) {
-        self.current = results.get(&self.subscriber_id).cloned();
+        // If bob subscribes right after he signs in, the query can still have
+        // the result the server sent alice. For him it's loading.
+        let for_previous_user = results.user_changes_of_results < self.user_changes_when_subscribed;
+        self.current = results
+            .get(&self.subscriber_id)
+            .filter(|_| !for_previous_user)
+            .cloned();
         self.current_cached_server_ts = results.cached_server_ts(&self.subscriber_id);
         self.current_user_changes = results.user_changes;
         self.current_user_changes_of_results = results.user_changes_of_results;

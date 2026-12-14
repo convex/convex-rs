@@ -637,10 +637,11 @@ impl ConvexClientBuilder {
     /// organization, keeps the results cached under the old claims.
     ///
     /// When the user changes, subscriptions also lose the results the server
-    /// sent the previous user in this run. While the client is connected, they
-    /// show those until the server has sent the new user's, as without a query
-    /// cache. While it's disconnected, or once it notices that it lost the
-    /// connection, which can take 30 seconds, they go back to loading.
+    /// sent the previous user in this run. While the client is connected,
+    /// existing subscriptions show those until the server has sent the new
+    /// user's, as without a query cache. While it's disconnected, or once it
+    /// notices that it lost the connection, which can take 30 seconds, they go
+    /// back to loading. Subscriptions made after the change start out loading.
     ///
     /// Cached results can be outdated, and results cached for different
     /// queries can come from different times.
@@ -2329,6 +2330,23 @@ pub mod tests {
         Ok(())
     }
 
+    /// [`fake_transition`] to the identity of the client's `sign_ins`th
+    /// `set_auth` call, which the server has now applied.
+    fn fake_sign_in_transition(
+        start_version: StateVersion,
+        sign_ins: usize,
+        modifications: Vec<(QueryId, Value)>,
+    ) -> ServerMessage {
+        let (mut transition, _) = fake_transition(start_version, modifications);
+        let ServerMessage::Transition { end_version, .. } = &mut transition else {
+            unreachable!();
+        };
+        for _ in 0..sign_ins {
+            end_version.identity.incr();
+        }
+        transition
+    }
+
     /// A client whose server sent alice 10 for `getValue1`, with a stream that
     /// yielded it. Then bob signed in, and the server hasn't answered yet.
     async fn client_bob_signed_in_to(
@@ -2382,6 +2400,63 @@ pub mod tests {
                 "the app would go on showing alice's result to bob; with a cache: {cached}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_subscription_made_after_sign_in_doesnt_get_the_previous_users_result(
+    ) -> anyhow::Result<()> {
+        for storage in [None, Some(Arc::new(MemoryStorage::default()) as _)] {
+            let (mut client, mut test_protocol, mut alices_states, version) =
+                client_bob_signed_in_to(storage).await?;
+            let mut results = client.subscribe("getValue1", btreemap! {}).await?;
+            let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+            assert_eq!(
+                state_within_200ms(&mut states).await,
+                Some(QueryState::Loading)
+            );
+            // An update to another query publishes alice's result again.
+            let mut mutation_client = client.clone();
+            let _other = client.subscribe("getValue2", btreemap! {}).await?;
+            tokio::spawn(async move {
+                mutation_client
+                    .mutation_with_optimistic_update("setValue2", btreemap! {}, |store| {
+                        store.set_query(&"getValue2".parse()?, &btreemap! {}, Some(5.into()));
+                        Ok(())
+                    })
+                    .await
+            });
+            assert_eq!(state_within_200ms(&mut states).await, None);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), results.next())
+                    .await
+                    .is_err(),
+                "alice's result was yielded to bob"
+            );
+
+            let transition =
+                fake_sign_in_transition(version, 2, vec![(states.id().query_id(), 20.into())]);
+            test_protocol.fake_server_response(transition).await?;
+            let bobs_result = FunctionResult::Value(20.into());
+            let bobs_state = Some(QueryState::Result(bobs_result.clone()));
+            assert_eq!(state_within_200ms(&mut states).await, bobs_state);
+            assert_eq!(state_within_200ms(&mut alices_states).await, bobs_state);
+            assert_eq!(results.next().await, Some(bobs_result));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_query_made_after_sign_in_doesnt_return_the_previous_users_result(
+    ) -> anyhow::Result<()> {
+        let (mut client, mut test_protocol, alices_states, version) =
+            client_bob_signed_in_to(None).await?;
+        let query = tokio::spawn(async move { client.query("getValue1", btreemap! {}).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let transition =
+            fake_sign_in_transition(version, 2, vec![(alices_states.id().query_id(), 20.into())]);
+        test_protocol.fake_server_response(transition).await?;
+        assert_eq!(query.await??, FunctionResult::Value(20.into()));
         Ok(())
     }
 
