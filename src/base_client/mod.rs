@@ -372,6 +372,19 @@ impl LocalSyncState {
     }
 }
 
+/// Whether [`RemoteQuerySet`] has results of the user who was signed in
+/// before. Always `No` without a query cache.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreviousUsersResults {
+    No,
+    /// The server is about to replace them with the current user's, so they're
+    /// shown until then.
+    Shown,
+    /// The client was disconnected when the user changed, so it can take long
+    /// until the server replaces them.
+    Hidden,
+}
+
 #[derive(Debug)]
 struct RemoteQuerySet {
     version: StateVersion,
@@ -379,6 +392,7 @@ struct RemoteQuerySet {
     /// The queries whose latest result the server sent on this connection
     /// before any sign-in, so it's nobody's private data.
     answered_signed_out: BTreeSet<QueryId>,
+    previous_users_results: PreviousUsersResults,
 }
 
 impl RemoteQuerySet {
@@ -387,6 +401,26 @@ impl RemoteQuerySet {
             version: StateVersion::initial(),
             remote_query_set: Default::default(),
             answered_signed_out: BTreeSet::new(),
+            previous_users_results: PreviousUsersResults::No,
+        }
+    }
+
+    /// The results to show subscribers.
+    fn shown_results(&self) -> impl Iterator<Item = (&QueryId, &FunctionResult)> {
+        let hidden = self.previous_users_results == PreviousUsersResults::Hidden;
+        self.remote_query_set.iter().filter(move |_| !hidden)
+    }
+
+    /// The signed-in user signed out, or someone else signed in.
+    fn user_changed(&mut self) {
+        if self.version == StateVersion::initial() {
+            // These results are from the previous connection. The server can
+            // still send more of them on this one, if the client has already
+            // queued the previous user's token for it, so those are hidden.
+            self.remote_query_set.clear();
+            self.previous_users_results = PreviousUsersResults::Hidden;
+        } else if self.previous_users_results == PreviousUsersResults::No {
+            self.previous_users_results = PreviousUsersResults::Shown;
         }
     }
 
@@ -394,10 +428,19 @@ impl RemoteQuerySet {
     /// last results of queries matching `keep`. The server resends every
     /// query in its first transition on the new connection, so until then
     /// these stand in rather than the queries appearing to have no result.
-    fn restart(&mut self, keep: impl Fn(QueryId) -> bool) {
+    ///
+    /// A previous user's results are deleted. Returns whether they were shown.
+    fn restart(&mut self, keep: impl Fn(QueryId) -> bool) -> bool {
         self.version = StateVersion::initial();
-        self.remote_query_set.retain(|query_id, _| keep(*query_id));
         self.answered_signed_out.clear();
+        let previous_users_results = self.previous_users_results;
+        // The client sends only the current user's token on the new
+        // connection.
+        self.previous_users_results = PreviousUsersResults::No;
+        self.remote_query_set.retain(|query_id, _| {
+            previous_users_results == PreviousUsersResults::No && keep(*query_id)
+        });
+        previous_users_results == PreviousUsersResults::Shown
     }
 
     fn transition(&mut self, transition: ServerMessage) -> Result<(), ReconnectProtocolReason> {
@@ -620,6 +663,10 @@ impl BaseConvexClient {
     /// or in as someone else, which deletes them. If the server rejects the
     /// user's token, they're hidden until the client fetches a token on
     /// reconnecting, and deleted only if that token is someone else's.
+    ///
+    /// When the user changes, the results the server sent the previous user
+    /// are shown only while the server is about to replace them, which it does
+    /// unless the connection is lost.
     pub fn with_query_cache(deployment_url: &str, saved: Option<&[u8]>, max_bytes: usize) -> Self {
         let mut client = Self::new();
         let mut query_cache = QueryCache::new(deployment_url, max_bytes, saved);
@@ -981,10 +1028,25 @@ impl BaseConvexClient {
         self.outgoing_message_queue.insert(position, message);
         self.state.auth_fetcher = fetcher;
         self.state.fetcher_generation += 1;
+        let user_changes = self.state.latest_results.user_changes;
         self.set_query_cache_token(!fetch_failed);
         if self.query_cache.is_some() {
-            self.unpublished_results |= self.on_query_result_changes(BTreeSet::new());
+            let hidden_updates = match self.remote_query_set.previous_users_results {
+                PreviousUsersResults::Hidden => self.previous_users_optimistic_updates(),
+                PreviousUsersResults::Shown | PreviousUsersResults::No => BTreeSet::new(),
+            };
+            // Publishes a new `user_changes` even if no result changed: a
+            // subscriber may still show the previous user's value for a query
+            // that was already loading, e.g. after `reject_token` hid it.
+            self.unpublished_results |= self.on_query_result_changes(hidden_updates)
+                || self.state.latest_results.user_changes != user_changes;
         }
+    }
+
+    /// The optimistic updates of mutations made before auth last changed.
+    fn previous_users_optimistic_updates(&self) -> BTreeSet<RequestId> {
+        self.optimistic_query_results
+            .updates_before(RequestId::new(self.auth_changed_at))
     }
 
     /// Pop the next message from the outgoing message queue.
@@ -1049,6 +1111,7 @@ impl BaseConvexClient {
                 // identity may belong to someone else, so they aren't cached.
                 // They still replace restored values.
                 if end_version.identity == self.state.identity_version {
+                    self.remote_query_set.previous_users_results = PreviousUsersResults::No;
                     // After a sign-in the server reruns every query but sends
                     // only the results that changed, so results it sent
                     // before the sign-in are recorded too. Not those it sent
@@ -1183,8 +1246,8 @@ impl BaseConvexClient {
 
     /// The latest query results, if they changed in a call that can't return
     /// them: [`subscribe`](Self::subscribe()) showing a cached or optimistic
-    /// result, [`set_auth_fetcher`](Self::set_auth_fetcher()) deleting another
-    /// user's cached results, or
+    /// result, [`set_auth_fetcher`](Self::set_auth_fetcher()) taking away
+    /// another user's results, or
     /// [`receive_message`](Self::receive_message()) hiding them after an auth
     /// error. Call this after such calls to notify subscribers.
     pub fn take_unpublished_results(&mut self) -> Option<QueryResults> {
@@ -1254,9 +1317,14 @@ impl BaseConvexClient {
         let Some(query_cache) = &mut self.query_cache else {
             return false;
         };
+        let previous_owner_signed_in = query_cache.is_owner_signed_in();
         let owner_changed = query_cache.set_token(token, signed_in);
         if let (true, Some(callback)) = (owner_changed, &self.on_query_cache_owner_change) {
             callback();
+        }
+        if owner_changed && previous_owner_signed_in {
+            self.remote_query_set.user_changed();
+            self.state.latest_results.user_changes += 1;
         }
         owner_changed
     }
@@ -1296,9 +1364,10 @@ impl BaseConvexClient {
     /// the websocket closes and reconnects. If an auth fetcher is set, it
     /// first fetches a fresh token for the new connection.
     ///
-    /// Returns the new [`QueryResults`] if rolling back the optimistic updates
-    /// of mutations that failed instead of being resent changed any subscribed
-    /// query's result.
+    /// Returns the new [`QueryResults`] to publish if rolling back the
+    /// optimistic updates of mutations that failed instead of being resent
+    /// changed any subscribed query's result, or if the fresh token is for a
+    /// different user than the results were.
     #[must_use = "publish the returned results to subscribers"]
     pub async fn resend_ongoing_queries_mutations(&mut self) -> Option<QueryResults> {
         let refreshed = match self.refresh_auth_token() {
@@ -1334,34 +1403,47 @@ impl BaseConvexClient {
         if is_someone_else(&previous_token, &self.state.token) {
             self.auth_changed_at = self.next_request_id;
         }
-        let (mut ongoing_mutation_messages, failed_requests) = self
+        let (mut ongoing_mutation_messages, mut dropped_updates) = self
             .request_manager
             .restart(RequestId::new(self.auth_changed_at));
 
-        let state = &self.state;
-        self.remote_query_set
-            .restart(|query_id| state.query_token(query_id).is_some());
         // Only a fetch that succeeded counts as signing in, as in
         // `set_auth_fetcher`. Whether `set_token` changed which restored
         // values subscribers are shown: it deleted the previous owner's, or
         // brought back the ones `reject_token` hid.
         let mut restored_values_changed = false;
+        let user_changes = self.state.latest_results.user_changes;
         if let Some(token_fetched) = token_fetched {
             let had_restored = self.has_restored_results();
             let owner_changed = self.set_query_cache_token(token_fetched);
             restored_values_changed = owner_changed || self.has_restored_results() != had_restored;
         }
+        let state = &self.state;
+        let deleted_shown_results = self
+            .remote_query_set
+            .restart(|query_id| state.query_token(query_id).is_some());
+        if deleted_shown_results {
+            self.state.latest_results.user_changes += 1;
+        }
+        let user_changed = self.state.latest_results.user_changes != user_changes;
+        if user_changed {
+            dropped_updates.extend(self.previous_users_optimistic_updates());
+        }
         // Roll back the optimistic updates of mutations that failed rather
         // than being resent.
-        let rolled_back_results = ((!failed_requests.is_empty() || restored_values_changed)
-            && self.on_query_result_changes(failed_requests))
-        .then(|| self.state.latest_results.clone());
+        let results_changed =
+            (!dropped_updates.is_empty() || restored_values_changed || user_changed)
+                && self.on_query_result_changes(dropped_updates);
+        // As in `change_auth`, a new `user_changes` is published even if no
+        // result changed.
+        let new_results =
+            (results_changed || user_changed).then(|| self.state.latest_results.clone());
         for state_restart_message in state_restart_messages {
             self.outgoing_message_queue.push_back(state_restart_message);
         }
         self.outgoing_message_queue
             .append(&mut ongoing_mutation_messages);
-        rolled_back_results
+        new_results
     }
 
     /// Recompute local query results from the server's results and the
@@ -1370,9 +1452,8 @@ impl BaseConvexClient {
     ///
     /// Returns whether any subscribed query's result changed.
     fn on_query_result_changes(&mut self, completed_requests: BTreeSet<RequestId>) -> bool {
-        let remote_query_results = &self.remote_query_set.remote_query_set;
         let mut query_token_to_value = QueryResultsMap::new();
-        for (query_id, result) in remote_query_results.iter() {
+        for (query_id, result) in self.remote_query_set.shown_results() {
             // It's possible that we've already unsubscribed to this query but
             // the server hasn't learned about that yet. If so, ignore this one.
             let Some(query_token) = self.state.query_token(*query_id) else {
@@ -1476,7 +1557,13 @@ macro_rules! convex_logs {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{
+        str::FromStr,
+        sync::{
+            Arc,
+            Mutex,
+        },
+    };
 
     use convex_sync_types::{
         types::ErrorPayload,
@@ -3098,6 +3185,241 @@ mod tests {
         next_run.set_auth_fetcher(signed_in_as("alice")).await;
         let subscriber_id = subscribe_to_counter(&mut next_run);
         assert_eq!(next_run.latest_results().get(&subscriber_id), None);
+    }
+
+    /// A client with a query cache that is signed in as alice, whose result
+    /// the server sent for `counter:get` is 1.
+    async fn client_with_alices_result() -> (BaseConvexClient, SubscriberId) {
+        let mut client = client_with_query_cache(None);
+        client.set_auth_fetcher(signed_in_as("alice")).await;
+        let subscriber_id = subscribe_to_counter(&mut client);
+        let query_id = counter_query_id(&client);
+        server_sends(&mut client, query_updated(query_id, 1.0));
+        (client, subscriber_id)
+    }
+
+    /// Sets the result of `counter:get`.
+    fn set_counter(value: f64) -> OptimisticUpdate {
+        Box::new(move |store| {
+            let path = "counter:get".parse()?;
+            store.set_query(&path, &BTreeMap::new(), Some(value.into()));
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn test_changing_user_while_disconnected_takes_away_the_users_results() {
+        for next_user in [None, Some("bob")] {
+            let (mut client, subscriber_id) = client_with_alices_result().await;
+            // The connection drops, and the client can't connect again.
+            let _ = client.resend_ongoing_queries_mutations().await;
+            assert_eq!(
+                client.latest_results().get(&subscriber_id),
+                Some(&FunctionResult::Value(1.0.into()))
+            );
+
+            let fetcher = next_user.and_then(signed_in_as);
+            client.set_auth_fetcher(fetcher).await;
+            let results = client.take_unpublished_results().unwrap();
+            assert_eq!(results.get(&subscriber_id), None, "{next_user:?}");
+            let new_subscriber_id = subscribe_to_counter(&mut client);
+            assert_eq!(client.latest_results().get(&new_subscriber_id), None);
+
+            // Once connected, the server sends the current user's result.
+            let _ = client.resend_ongoing_queries_mutations().await;
+            let query_id = counter_query_id(&client);
+            server_sends(&mut client, query_updated(query_id, 2.0));
+            assert_eq!(
+                client.latest_results().get(&subscriber_id),
+                Some(&FunctionResult::Value(2.0.into()))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_losing_the_connection_after_signing_out_takes_away_the_users_results() {
+        let (mut client, subscriber_id) = client_with_alices_result().await;
+        // The client doesn't know yet that the connection is gone, so the
+        // server seems about to send the signed-out results.
+        client.set_auth_fetcher(None).await;
+        assert!(client.latest_results().get(&subscriber_id).is_some());
+
+        let results = client.resend_ongoing_queries_mutations().await.unwrap();
+        assert_eq!(results.get(&subscriber_id), None);
+    }
+
+    #[tokio::test]
+    async fn test_reconnecting_as_someone_else_takes_away_the_users_results() {
+        let mut client = client_with_query_cache(None);
+        client
+            .set_auth_fetcher(fetcher_refreshing_to(Some("alice"), "bob"))
+            .await;
+        let subscriber_id = subscribe_to_counter(&mut client);
+        let query_id = counter_query_id(&client);
+        server_sends(&mut client, query_updated(query_id, 1.0));
+
+        let results = client.resend_ongoing_queries_mutations().await.unwrap();
+        assert_eq!(results.get(&subscriber_id), None);
+    }
+
+    #[tokio::test]
+    async fn test_signed_out_users_results_stay_hidden_when_the_server_sends_them_again() {
+        let (mut client, subscriber_id) = client_with_alices_result().await;
+        // The client is connecting again when she signs out, and has already
+        // queued her token.
+        let _ = client.resend_ongoing_queries_mutations().await;
+        let alices_identity = client.state.identity_version;
+        client.set_auth_fetcher(None).await;
+
+        // The server first runs the query as her, and then signed out.
+        let query_id = counter_query_id(&client);
+        let start_version = client.remote_query_set.version;
+        let end_version = StateVersion {
+            identity: alices_identity,
+            ts: start_version.ts.succ().unwrap(),
+            ..start_version
+        };
+        let results = client
+            .receive_message(ServerMessage::Transition {
+                start_version,
+                end_version,
+                modifications: vec![query_updated(query_id, 1.0)],
+                client_clock_skew: None,
+                server_ts: None,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(results.get(&subscriber_id), None);
+        server_sends(&mut client, query_updated(query_id, 2.0));
+        assert_eq!(
+            client.latest_results().get(&subscriber_id),
+            Some(&FunctionResult::Value(2.0.into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_signed_out_users_optimistic_updates_are_not_shown() {
+        let (mut client, subscriber_id) = client_with_alices_result().await;
+        let _ = client.resend_ongoing_queries_mutations().await;
+        let path: UdfPath = "counter:set".parse().unwrap();
+        let alices = client
+            .mutation_with_optimistic_update(path.clone(), BTreeMap::new(), set_counter(10.0))
+            .unwrap();
+        client.set_auth_fetcher(signed_in_as("bob")).await;
+        assert_eq!(client.latest_results().get(&subscriber_id), None);
+        drop(alices);
+
+        // Bob's are.
+        let bobs = client
+            .mutation_with_optimistic_update(path, BTreeMap::new(), set_counter(20.0))
+            .unwrap();
+        assert_eq!(
+            bobs.optimistic_results.unwrap().get(&subscriber_id),
+            Some(&FunctionResult::Value(20.0.into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_signing_out_drops_the_optimistic_updates_made_while_offline() {
+        let saved = cache_counter(signed_in_as("alice"), 1.0).await;
+        let mut client = client_with_query_cache(Some(&saved));
+        let subscriber_id = subscribe_to_counter(&mut client);
+        // The app starts offline, so alice's token can't be fetched. Her
+        // optimistic update doesn't show over her cached result.
+        client
+            .set_auth_fetcher(fetcher_refreshing_to(None, "alice"))
+            .await;
+        let _mutation = client
+            .mutation_with_optimistic_update(
+                "counter:set".parse().unwrap(),
+                BTreeMap::new(),
+                set_counter(10.0),
+            )
+            .unwrap();
+        client.set_auth_fetcher(None).await;
+        assert_eq!(client.latest_results().get(&subscriber_id), None);
+    }
+
+    #[tokio::test]
+    async fn test_reconnecting_as_someone_else_drops_a_completed_mutations_update() {
+        // The fetcher's token is alice's on the first reconnect, and bob's on
+        // the second, which happens before the server sent a transition.
+        let tokens = Arc::new(Mutex::new(VecDeque::from(["alice", "alice", "bob"])));
+        let fetcher: AuthTokenFetcher = Box::new(move |_| {
+            let user = tokens.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Ok(jwt(user)) })
+        });
+        let mut client = client_with_query_cache(None);
+        client.set_auth_fetcher(Some(fetcher)).await;
+        let subscriber_id = subscribe_to_counter(&mut client);
+        while client.pop_next_message().is_some() {}
+        let _mutation = client
+            .mutation_with_optimistic_update(
+                "counter:set".parse().unwrap(),
+                BTreeMap::new(),
+                set_counter(10.0),
+            )
+            .unwrap();
+        let request_id = drain_mutation_message(&mut client);
+        // A completed mutation doesn't fail on a reconnect. Its update waits
+        // for a transition at this timestamp.
+        let ts = Timestamp::MIN.succ().unwrap();
+        client
+            .receive_message(mutation_succeeded(request_id, ts))
+            .unwrap();
+        let _ = client.resend_ongoing_queries_mutations().await;
+        assert_eq!(
+            client.latest_results().get(&subscriber_id),
+            Some(&FunctionResult::Value(10.0.into()))
+        );
+
+        let results = client.resend_ongoing_queries_mutations().await.unwrap();
+        assert_eq!(results.get(&subscriber_id), None);
+    }
+
+    #[tokio::test]
+    async fn test_user_changes_counts_only_results_taken_away_from_a_user() {
+        let (mut client, subscriber_id) = client_with_alices_result().await;
+        let user_changes = |client: &BaseConvexClient| client.latest_results().user_changes;
+        assert_eq!(user_changes(&client), 0);
+        // Losing the connection and refreshing the token take nothing away.
+        let _ = client.resend_ongoing_queries_mutations().await;
+        client.set_auth_fetcher(signed_in_as("alice")).await;
+        assert_eq!(user_changes(&client), 0);
+
+        client.set_auth_fetcher(signed_in_as("bob")).await;
+        assert_eq!(user_changes(&client), 1);
+        // This one is bob's, and reconnecting keeps it.
+        let _mutation = client
+            .mutation_with_optimistic_update(
+                "counter:set".parse().unwrap(),
+                BTreeMap::new(),
+                set_counter(20.0),
+            )
+            .unwrap();
+        let _ = client.resend_ongoing_queries_mutations().await;
+        assert_eq!(
+            client.latest_results().get(&subscriber_id),
+            Some(&FunctionResult::Value(20.0.into()))
+        );
+        assert_eq!(user_changes(&client), 1);
+    }
+
+    #[tokio::test]
+    async fn test_signing_in_while_disconnected_keeps_signed_out_results() {
+        let mut client = client_with_query_cache(None);
+        let subscriber_id = subscribe_to_counter(&mut client);
+        let query_id = counter_query_id(&client);
+        server_sends(&mut client, query_updated(query_id, 1.0));
+        let _ = client.resend_ongoing_queries_mutations().await;
+
+        client.set_auth_fetcher(signed_in_as("alice")).await;
+        assert!(client.latest_results().get(&subscriber_id).is_some());
+        // So does a login that fails keep the user's own.
+        let (mut client, subscriber_id) = client_with_alices_result().await;
+        let _ = client.resend_ongoing_queries_mutations().await;
+        client.set_auth_fetcher(failing_fetcher()).await;
+        assert!(client.latest_results().get(&subscriber_id).is_some());
     }
 
     #[tokio::test]

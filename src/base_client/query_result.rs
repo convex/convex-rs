@@ -74,6 +74,11 @@ pub struct QueryResults {
     /// Queries showing a value restored from the query cache rather than one
     /// the server sent in this run, with the value's server timestamp.
     pub(super) cached: OrdMap<QueryId, u64>,
+    /// How many times results were taken away because the app signed out or in
+    /// as someone else. If it's higher than when a subscriber was shown a
+    /// result, that result was a previous user's. A subscriber can't tell from
+    /// the results alone, because it may skip some.
+    pub(crate) user_changes: u64,
 }
 
 impl QueryResults {
@@ -151,6 +156,7 @@ mod tests {
                 s(q(2), 0)
             },
             cached: ordmap! { q(1) => 7 },
+            user_changes: 0,
         };
         assert_eq!(qr.cached_server_ts(&s(q(1), 0)), Some(7));
         assert!(!qr.is_cached(&s(q(0), 0)));

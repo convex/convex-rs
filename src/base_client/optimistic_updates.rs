@@ -294,6 +294,16 @@ impl OptimisticQueryResults {
         Ok(modified_queries)
     }
 
+    /// The mutations with an id below `mutation_id` whose optimistic updates
+    /// are pending.
+    pub(super) fn updates_before(&self, mutation_id: RequestId) -> BTreeSet<RequestId> {
+        self.optimistic_updates
+            .iter()
+            .map(|update| update.mutation_id)
+            .filter(|id| *id < mutation_id)
+            .collect()
+    }
+
     /// Whether any optimistic update is pending.
     pub(super) fn has_updates(&self) -> bool {
         !self.optimistic_updates.is_empty()

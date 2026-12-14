@@ -51,7 +51,9 @@
   `cached_server_ts()` on `QuerySubscription`, `QueryStateStream` and
   `QueryResults` tell cached results from the server's. The cache holds one
   user's results and deletes them when the app signs out or signs in as someone
-  else. With a query cache, `set_auth` and `set_auth_callback(None)` return
+  else. Results the server sent that user in this run then go back to loading if
+  the client is disconnected, instead of being shown until it reconnects. With a
+  query cache, `set_auth` and `set_auth_callback(None)` return
   after the deletion has been saved to storage, or one save of it has failed, so
   await them before dropping the client. If the storage can't be read when the
   client starts, the client works without a cache and restores it once it can.

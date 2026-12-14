@@ -636,6 +636,12 @@ impl ConvexClientBuilder {
     /// A new token for the same user with other claims, such as another
     /// organization, keeps the results cached under the old claims.
     ///
+    /// When the user changes, subscriptions also lose the results the server
+    /// sent the previous user in this run. While the client is connected, they
+    /// show those until the server has sent the new user's, as without a query
+    /// cache. While it's disconnected, or once it notices that it lost the
+    /// connection, which can take 30 seconds, they go back to loading.
+    ///
     /// Cached results can be outdated, and results cached for different
     /// queries can come from different times.
     /// [`QuerySubscription::is_cached`] and [`QueryResults::is_cached`] tell

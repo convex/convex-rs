@@ -152,6 +152,12 @@ impl QueryCache {
         self.rejected_token.is_none() && !self.restored.is_empty()
     }
 
+    /// Whether the results belong to someone who was signed in, rather than to
+    /// nobody.
+    pub(super) fn is_owner_signed_in(&self) -> bool {
+        self.owner != owner(&AuthenticationToken::None)
+    }
+
     fn take_seq(&mut self) -> u64 {
         self.next_seq += 1;
         self.next_seq
