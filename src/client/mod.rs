@@ -1869,7 +1869,14 @@ pub mod tests {
             }
             longest_delay = longest_delay.max(failed_at.elapsed());
         }
-        assert!(longest_delay > Duration::from_secs(1), "{longest_delay:?}");
+        // `Backoff` waits a random part of a limit that starts at 100ms and
+        // doubles with each failure, up to 12.8s here. If a save reset it, the
+        // limit would stay at 100ms. Otherwise all eight delays are under
+        // 200ms only about once in 2 million runs.
+        assert!(
+            longest_delay > Duration::from_millis(200),
+            "{longest_delay:?}"
+        );
         Ok(())
     }
 
