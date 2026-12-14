@@ -2274,6 +2274,30 @@ pub mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_first_poll_after_signing_out_doesnt_yield_the_users_result() -> anyhow::Result<()>
+    {
+        let storage = storage_with_cached_value_for(Some(user_jwt("alice"))).await?;
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage)).await?;
+        client.set_auth(Some(user_jwt("alice"))).await;
+        let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+        let mut results = client.subscribe("getValue1", btreemap! {}).await?;
+
+        client.set_auth(None).await;
+        assert_eq!(
+            state_within_200ms(&mut states).await,
+            Some(QueryState::Loading)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), results.next())
+                .await
+                .is_err(),
+            "alice's result was yielded after she signed out"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_states_yield_when_the_server_confirms_a_cached_result() -> anyhow::Result<()> {
         let storage = storage_with_cached_value().await?;
         let (mut client, mut test_protocol) =

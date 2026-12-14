@@ -191,6 +191,11 @@ impl Stream for QuerySubscription {
         cx: &mut task::Context<'_>,
     ) -> task::Poll<Option<Self::Item>> {
         if std::mem::take(&mut self.yield_initial) {
+            // The client may have deleted a cached result since `subscribe`
+            // returned it, because the user signed out.
+            if self.current_cached_server_ts.is_some() {
+                let _ = self.poll_current(cx);
+            }
             if let Some(initial) = self.current.clone() {
                 self.yielded_cached_server_ts = self.current_cached_server_ts;
                 return task::Poll::Ready(Some(initial));
@@ -333,12 +338,14 @@ impl Stream for QueryStateStream {
         cx: &mut task::Context<'_>,
     ) -> task::Poll<Option<Self::Item>> {
         loop {
-            // On the first poll this yields the state `subscribe` returned
-            // with, before anything is read from the client's worker.
+            // The first poll yields the state `subscribe` returned with, unless
+            // the client's worker has sent a newer one, e.g. because the user
+            // signed out.
+            let polled = self.subscription.poll_current(cx);
             if let Some(state) = self.changed_state() {
                 return task::Poll::Ready(Some(state));
             }
-            if std::task::ready!(self.subscription.poll_current(cx)).is_none() {
+            if std::task::ready!(polled).is_none() {
                 return task::Poll::Ready(None);
             }
         }
