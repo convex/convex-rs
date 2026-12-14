@@ -112,6 +112,11 @@ impl QueryCacheStorage for SqliteQueryCacheStorage {
 /// Opens the database in the file at `path`, creating the file and its
 /// directory if needed.
 fn open_database(path: &Path) -> anyhow::Result<Connection> {
+    // `set_permissions` below would make a directory unusable.
+    anyhow::ensure!(
+        !path.is_dir(),
+        "query cache database {path:?} is a directory"
+    );
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory)
             .with_context(|| format!("creating query cache directory {directory:?}"))?;
@@ -264,6 +269,20 @@ mod tests {
         SqliteQueryCacheStorage::new(&path)?.load()?;
         assert_eq!(mode(&path)?, 0o600);
         std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_sqlite_storage_leaves_a_directory_alone() -> anyhow::Result<()> {
+        let path = temp_path("a-directory");
+        std::fs::create_dir(&path)?;
+        let mode_before = mode(&path)?;
+        let storage = SqliteQueryCacheStorage::new(&path)?;
+        assert!(storage.load().is_err());
+        assert!(storage.save(b"one").is_err());
+        assert_eq!(mode(&path)?, mode_before);
+        std::fs::remove_dir(&path)?;
         Ok(())
     }
 
