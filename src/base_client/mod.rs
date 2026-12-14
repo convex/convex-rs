@@ -1383,6 +1383,30 @@ impl BaseConvexClient {
         }
     }
 
+    /// Called by the client's worker as soon as the WebSocket connection is
+    /// lost, before it waits for the auth fetcher to refresh the token for the
+    /// next connection, which can take as long as the network does.
+    ///
+    /// The server sends nothing more on the lost connection, so the client
+    /// counts as disconnected, as before the server's first transition. With a
+    /// query cache, results the server sent a previous user are taken away
+    /// now, because the server won't replace them before the client has
+    /// reconnected. The new results are left for
+    /// [`take_unpublished_results`](Self::take_unpublished_results).
+    pub(crate) fn connection_lost(&mut self) {
+        self.remote_query_set.version = StateVersion::initial();
+        let latest_results = &mut self.state.latest_results;
+        if self.query_cache.is_none()
+            || latest_results.user_changes_of_results == latest_results.user_changes
+        {
+            return;
+        }
+        latest_results.user_changes_of_results = latest_results.user_changes;
+        self.remote_query_set.remote_query_set.clear();
+        let previous_users_updates = self.previous_users_optimistic_updates();
+        self.unpublished_results |= self.on_query_result_changes(previous_users_updates);
+    }
+
     /// Resend all subscribed queries and ongoing mutations. Should be used once
     /// the websocket closes and reconnects. If an auth fetcher is set, it
     /// first fetches a fresh token for the new connection.
@@ -3576,6 +3600,16 @@ mod tests {
                 Some(&FunctionResult::Value(2.0.into()))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_signing_out_after_the_connection_is_lost_takes_away_the_users_results() {
+        let (mut client, subscriber_id) = client_with_alices_result().await;
+        // Her results stay while the client reconnects.
+        client.connection_lost();
+        assert!(client.latest_results().get(&subscriber_id).is_some());
+        client.set_auth_fetcher(None).await;
+        assert_eq!(client.latest_results().get(&subscriber_id), None);
     }
 
     #[tokio::test]

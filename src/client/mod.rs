@@ -2330,6 +2330,56 @@ pub mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn test_losing_the_connection_takes_away_the_previous_users_results_before_the_refresh(
+    ) -> anyhow::Result<()> {
+        let (mut client, mut test_protocol) = ConvexClient::with_test_protocol_and_query_cache(
+            Some(Arc::new(MemoryStorage::default())),
+        )
+        .await?;
+        client.set_auth(Some(user_jwt("alice"))).await;
+        let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+        assert_eq!(states.next().await, Some(QueryState::Loading));
+        let transition = fake_transition(
+            StateVersion::initial(),
+            vec![(states.id().query_id(), 10.into())],
+        )
+        .0;
+        test_protocol.fake_server_response(transition).await?;
+        assert_eq!(
+            states.next().await,
+            Some(QueryState::Result(FunctionResult::Value(10.into())))
+        );
+
+        // Bob signs in. His auth callback can't refresh his token while the
+        // device is offline.
+        let bob = AuthenticationToken::User(user_jwt("bob"));
+        let bobs_callback: crate::client::AuthTokenFetcher = Box::new(move |force_refresh| {
+            let token = bob.clone();
+            Box::pin(async move {
+                if force_refresh {
+                    std::future::pending::<()>().await;
+                }
+                Ok(token)
+            })
+        });
+        client.set_auth_callback(Some(bobs_callback)).await;
+        assert_eq!(state_within_200ms(&mut states).await, None);
+
+        // The connection is lost before the server answered for bob.
+        test_protocol
+            .fake_server_response(ServerMessage::FatalError {
+                error_message: "connection lost".into(),
+            })
+            .await?;
+        assert_eq!(
+            state_within_200ms(&mut states).await,
+            Some(QueryState::Loading)
+        );
+        assert!(states.user_changed());
+        Ok(())
+    }
+
     /// [`fake_transition`] to the identity of the client's `sign_ins`th
     /// `set_auth` call, which the server has now applied.
     fn fake_sign_in_transition(

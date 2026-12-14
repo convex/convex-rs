@@ -118,7 +118,9 @@ pub async fn worker<T: SyncProtocol>(
             }
         };
 
-        // E.g. an `AuthError` deleted cached results.
+        // E.g. an `AuthError` hid cached results, or the user changed and the
+        // server never answered.
+        base_client.connection_lost();
         if let Some(results) = base_client.take_unpublished_results() {
             let _ = watch_sender.send(results);
         }
