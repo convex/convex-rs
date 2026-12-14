@@ -168,8 +168,13 @@ pub async fn worker<T: SyncProtocol>(
         .await;
         // A request that changes auth during the refresh ends the wait: the
         // token being fetched is for the previous sign-in, and its fetcher
-        // may never return. The refresh starts again with the new fetcher, or
-        // is skipped after a sign-out.
+        // may never return. `set_auth_callback` has just fetched a token from
+        // the new callback, so the connection uses that one rather than have
+        // the callback refresh it. The callback can be the same one as before:
+        // the mobile SDKs set it again whenever it passes a token to
+        // `onIdToken`, which it may do during every refresh. The new callback
+        // is asked to refresh only if it returned no token, e.g. because it
+        // failed.
         let refreshed = loop {
             let Some(refresh) = base_client.refresh_auth_token() else {
                 break None;
@@ -181,7 +186,7 @@ pub async fn worker<T: SyncProtocol>(
                 &mut watch_sender,
             )
             .await;
-            if refreshed.is_some() {
+            if refreshed.is_some() || base_client.has_auth_token() {
                 break refreshed;
             }
         };

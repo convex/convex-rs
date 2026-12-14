@@ -1191,6 +1191,12 @@ impl BaseConvexClient {
         })
     }
 
+    /// Whether the client has a token to authenticate with, which the server
+    /// may not have accepted.
+    pub(crate) fn has_auth_token(&self) -> bool {
+        self.state.token != AuthenticationToken::None
+    }
+
     /// The cached query results to save, if they changed since the last
     /// call: the newest that fit in the cache's `max_bytes`.
     ///

@@ -1,7 +1,13 @@
 //! Tests of [`ConvexClient`] against a WebSocket server in the same process,
 //! so they exercise the real WebSocket worker along with the client worker.
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{
+            AtomicUsize,
+            Ordering,
+        },
+        Arc,
+    },
     time::Duration,
 };
 
@@ -364,16 +370,20 @@ async fn test_requests_are_answered_when_auth_changes_during_a_reconnect() -> an
     connection.receive_authenticate().await?;
 
     // The token expires, and the app signs in as someone else while the
-    // client refreshes it. The new callback's refresh blocks too.
+    // client refreshes it. The new callback returns no token when it's first
+    // called, so it's asked to refresh, and its refresh blocks too.
     connection.send(auth_error()).await?;
     tokio::time::timeout(TIMEOUT, refreshing.notified()).await?;
     let (bob_refreshing, bob_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let refresh_bob = blocking_auth_callback("bob", bob_refreshing.clone(), bob_release.clone());
     client
-        .set_auth_callback(Some(blocking_auth_callback(
-            "bob",
-            bob_refreshing.clone(),
-            bob_release.clone(),
-        )))
+        .set_auth_callback(Some(Box::new(move |force_refresh| {
+            if force_refresh {
+                refresh_bob(true)
+            } else {
+                Box::pin(async { anyhow::bail!("offline") })
+            }
+        })))
         .await;
     // The worker answers requests in order, so once this subscription is
     // answered, it has the new callback.
@@ -424,5 +434,48 @@ async fn test_reconnect_stops_waiting_for_a_replaced_callbacks_refresh() -> anyh
         connection.receive_authenticate().await?,
         AuthenticationToken::User("bob".into())
     );
+    Ok(())
+}
+
+/// An auth callback that sets itself again during each forced refresh, 50ms
+/// before it returns the token. The mobile SDKs do this when an app's
+/// `AuthProvider.loginFromCache` passes the fresh token to `onIdToken`: they
+/// call `set_auth_callback` with the same provider for each `onIdToken`.
+/// `refreshes` counts the forced refreshes.
+fn auth_callback_that_sets_itself(
+    client: ConvexClient,
+    refreshes: Arc<AtomicUsize>,
+) -> crate::client::AuthTokenFetcher {
+    Box::new(move |force_refresh| {
+        let (mut client, refreshes) = (client.clone(), refreshes.clone());
+        Box::pin(async move {
+            if force_refresh {
+                refreshes.fetch_add(1, Ordering::SeqCst);
+                let callback = auth_callback_that_sets_itself(client.clone(), refreshes);
+                tokio::spawn(async move { client.set_auth_callback(Some(callback)).await });
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(AuthenticationToken::User("token".into()))
+        })
+    })
+}
+
+#[tokio::test]
+async fn test_reconnect_finishes_when_the_callback_sets_itself_again() -> anyhow::Result<()> {
+    let server = FakeServer::start().await?;
+    let mut client = ConvexClient::new(&server.url()?).await?;
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let callback = auth_callback_that_sets_itself(client.clone(), refreshes.clone());
+    client.set_auth_callback(Some(callback)).await;
+    let mut connection = server.accept().await?;
+    connection.receive_authenticate().await?;
+
+    // The token expires.
+    connection.send(auth_error()).await?;
+    let mut connection = server.accept().await?;
+    let authenticated = connection.receive_authenticate().await;
+    let refreshes = refreshes.load(Ordering::SeqCst);
+    authenticated.with_context(|| format!("after {refreshes} refreshes"))?;
+    assert_eq!(refreshes, 1);
     Ok(())
 }

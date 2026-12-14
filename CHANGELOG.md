@@ -30,7 +30,8 @@
   `set_auth_callback` replaces that sign-in before the token arrives, instead of
   running as the replacement user.
 - A reconnect stops waiting for an auth callback's token refresh when `set_auth`
-  or `set_auth_callback` replaces the callback, and continues with the new one.
+  or `set_auth_callback` replaces the callback, and uses the new token. It asks
+  a new callback to refresh only if that callback returned no token.
 - `BaseConvexClient::refresh_auth_token` and
   `resend_ongoing_queries_mutations_with_token` split
   `resend_ongoing_queries_mutations` in two, for callers that keep handling
