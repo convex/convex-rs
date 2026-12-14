@@ -12,6 +12,12 @@ use std::{
     },
     future::Future,
     pin::Pin,
+    time::{
+        Duration,
+        Instant,
+        SystemTime,
+        UNIX_EPOCH,
+    },
 };
 
 use convex_sync_types::{
@@ -68,13 +74,45 @@ use optimistic_updates::{
 
 use self::request_manager::RequestType;
 
+#[cfg(test)]
+mod tests;
+
 /// A callback that fetches an auth token. The `bool` parameter indicates
-/// whether a forced refresh is requested (e.g. on websocket reconnect).
+/// whether a forced refresh is requested (e.g. on websocket reconnect, or
+/// shortly before the current token expires).
 pub type AuthTokenFetcher = Box<
     dyn Fn(bool) -> Pin<Box<dyn Future<Output = anyhow::Result<AuthenticationToken>> + Send>>
         + Send
         + Sync,
 >;
+
+/// Matches the JS client's default `refreshTokenLeewaySeconds`.
+const TOKEN_REFRESH_LEEWAY_SECS: u64 = 10;
+
+/// Pass `now` only for a token that may have been issued a while ago, such as
+/// a cached one. Like the JS client, fresh tokens are scheduled from their
+/// lifetime alone, so a fast local clock can't make each one refresh at once.
+fn token_refresh_delay(token: &AuthenticationToken, now: Option<SystemTime>) -> Option<Duration> {
+    let AuthenticationToken::User(jwt) = token else {
+        return None;
+    };
+    let payload = base64::decode_config(jwt.split('.').nth(1)?, base64::URL_SAFE_NO_PAD).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    let (iat, exp) = (claims["iat"].as_u64()?, claims["exp"].as_u64()?);
+    let lifetime = exp.checked_sub(iat)?;
+    if lifetime <= TOKEN_REFRESH_LEEWAY_SECS {
+        return None;
+    }
+    let valid_for = match now {
+        Some(now) => {
+            lifetime.min(exp.saturating_sub(now.duration_since(UNIX_EPOCH).ok()?.as_secs()))
+        },
+        None => lifetime,
+    };
+    Some(Duration::from_secs(
+        valid_for.saturating_sub(TOKEN_REFRESH_LEEWAY_SECS),
+    ))
+}
 
 #[derive(Clone, Eq, PartialEq, PartialOrd, Ord, Debug)]
 struct QueryToken(String);
@@ -125,6 +163,7 @@ struct LocalSyncState {
     auth_fetcher: Option<AuthTokenFetcher>,
     /// The token the client last authenticated with.
     token: AuthenticationToken,
+    token_refresh_at: Option<Instant>,
 }
 
 impl LocalSyncState {
@@ -228,14 +267,24 @@ impl LocalSyncState {
         self.query_id_to_token.get(&query_id).cloned()
     }
 
-    fn authenticate(&mut self, token: AuthenticationToken) -> ClientMessage {
-        self.token = token.clone();
+    fn authenticate(
+        &mut self,
+        token: AuthenticationToken,
+        now: Option<SystemTime>,
+    ) -> ClientMessage {
+        self.set_token(token.clone(), now);
         let base_version = self.identity_version;
         self.identity_version.incr();
         ClientMessage::Authenticate {
             base_version,
             token,
         }
+    }
+
+    fn set_token(&mut self, token: AuthenticationToken, now: Option<SystemTime>) {
+        self.token_refresh_at =
+            token_refresh_delay(&token, now).map(|delay| Instant::now() + delay);
+        self.token = token;
     }
 
     async fn restart(&mut self) -> Vec<ClientMessage> {
@@ -261,7 +310,9 @@ impl LocalSyncState {
                 });
                 self.identity_version.incr();
             }
-            self.token = token;
+            if token != self.token {
+                self.set_token(token, None);
+            }
         }
 
         let mut modifications = Vec::new();
@@ -684,16 +735,41 @@ impl BaseConvexClient {
                 // Only after the fetch, so dropping this future mid-fetch
                 // leaves auth unchanged.
                 self.auth_changed_at = self.next_request_id;
-                let message = self.state.authenticate(token);
+                let message = self.state.authenticate(token, Some(SystemTime::now()));
                 self.outgoing_message_queue.push_back(message);
                 self.state.auth_fetcher = Some(fetcher);
             },
             None => {
                 self.auth_changed_at = self.next_request_id;
                 self.state.auth_fetcher = None;
-                let message = self.state.authenticate(AuthenticationToken::None);
+                let message = self.state.authenticate(AuthenticationToken::None, None);
                 self.outgoing_message_queue.push_back(message);
             },
+        }
+    }
+
+    /// When [`BaseConvexClient::refresh_auth`] should be called, shortly
+    /// before the current JWT expires.
+    pub fn auth_refresh_at(&self) -> Option<Instant> {
+        self.state.token_refresh_at
+    }
+
+    /// Fetch a fresh token with `force_refresh=true` and authenticate with it
+    /// if it changed.
+    pub async fn refresh_auth(&mut self) {
+        self.state.token_refresh_at = None;
+        let Some(fetcher) = &self.state.auth_fetcher else {
+            return;
+        };
+        match fetcher(true).await {
+            Ok(token) if token != self.state.token => {
+                let message = self.state.authenticate(token, None);
+                self.outgoing_message_queue.push_back(message);
+            },
+            Ok(_) => {},
+            // Once the token expires, the server's AuthError makes the client
+            // reconnect, which fetches a token again.
+            Err(e) => tracing::error!("Auth fetcher failed during refresh: {e:?}"),
         }
     }
 
