@@ -16,6 +16,7 @@ use serde_json::{
 };
 
 use super::{
+    identity::owner,
     serialize_path_and_args,
     QueryToken,
 };
@@ -373,27 +374,6 @@ impl UnreadQueryCache {
             cache.set_token(token, true);
         }
         cache
-    }
-}
-
-/// Who `token` belongs to: its JWT's issuer and subject, which stay the same
-/// when it's refreshed. The JWT isn't verified, since this only decides which
-/// saved results to show. `None` if the user can't be identified.
-fn owner(token: &AuthenticationToken) -> Option<String> {
-    match token {
-        AuthenticationToken::None => Some("anonymous".to_owned()),
-        AuthenticationToken::User(jwt) => {
-            let payload = jwt.split('.').nth(1)?;
-            let payload = base64::decode_config(payload, base64::URL_SAFE_NO_PAD).ok()?;
-            let claims: JsonValue = serde_json::from_slice(&payload).ok()?;
-            let issuer = claims.get("iss")?.as_str()?;
-            let subject = claims.get("sub")?.as_str()?;
-            Some(format!("user:{issuer}|{subject}"))
-        },
-        AuthenticationToken::Admin(_, None) => Some("admin".to_owned()),
-        AuthenticationToken::Admin(_, Some(acting_as)) => {
-            Some(format!("admin:{}", acting_as.token_identifier.0))
-        },
     }
 }
 

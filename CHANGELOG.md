@@ -32,6 +32,10 @@
 - A reconnect stops waiting for an auth callback's token refresh when `set_auth`
   or `set_auth_callback` replaces the callback, and uses the new token. It asks
   a new callback to refresh only if that callback returned no token.
+- Setting a refreshed token for the same user keeps pending mutations and
+  actions, instead of failing them at the next reconnect with "Authentication
+  changed before the request completed". A token counts as refreshed if its
+  claims are the same, apart from those such as `exp` that each refresh changes.
 - `BaseConvexClient::refresh_auth_token` and
   `resend_ongoing_queries_mutations_with_token` split
   `resend_ongoing_queries_mutations` in two, for callers that keep handling

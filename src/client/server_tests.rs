@@ -131,6 +131,11 @@ impl FakeConnection {
         }
     }
 
+    async fn receive_mutation(&mut self) -> anyhow::Result<()> {
+        while !matches!(self.receive().await?, ClientMessage::Mutation { .. }) {}
+        Ok(())
+    }
+
     async fn send(&mut self, message: ServerMessage) -> anyhow::Result<()> {
         self.ws
             .send(Message::Text(JsonValue::from(message).to_string().into()))
@@ -451,11 +456,19 @@ fn auth_callback_that_sets_itself(
         Box::pin(async move {
             if force_refresh {
                 refreshes.fetch_add(1, Ordering::SeqCst);
-                let callback = auth_callback_that_sets_itself(client.clone(), refreshes);
+                let callback = auth_callback_that_sets_itself(client.clone(), refreshes.clone());
                 tokio::spawn(async move { client.set_auth_callback(Some(callback)).await });
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Ok(AuthenticationToken::User("token".into()))
+            let claims = serde_json::json!({
+                "iss": "https://auth.example.com",
+                "sub": "alice",
+                "iat": refreshes.load(Ordering::SeqCst),
+            });
+            let payload = base64::encode_config(claims.to_string(), base64::URL_SAFE_NO_PAD);
+            Ok(AuthenticationToken::User(format!(
+                "header.{payload}.signature"
+            )))
         })
     })
 }
@@ -470,12 +483,19 @@ async fn test_reconnect_finishes_when_the_callback_sets_itself_again() -> anyhow
     let mut connection = server.accept().await?;
     connection.receive_authenticate().await?;
 
-    // The token expires.
+    let mutation =
+        tokio::spawn(async move { client.mutation("messages:send", btreemap! {}).await });
+    connection.receive_mutation().await?;
+
+    // The token expires before the server runs the mutation.
     connection.send(auth_error()).await?;
     let mut connection = server.accept().await?;
     let authenticated = connection.receive_authenticate().await;
     let refreshes = refreshes.load(Ordering::SeqCst);
     authenticated.with_context(|| format!("after {refreshes} refreshes"))?;
     assert_eq!(refreshes, 1);
+    // The callback is for the same user, so the mutation is sent again.
+    connection.receive_mutation().await?;
+    mutation.abort();
     Ok(())
 }

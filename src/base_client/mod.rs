@@ -50,6 +50,8 @@ use request_manager::{
     RequestManager,
     AUTH_CHANGED_ERROR,
 };
+mod identity;
+use identity::is_same_identity;
 mod query_result;
 pub use query_result::{
     FunctionResult,
@@ -856,6 +858,8 @@ impl BaseConvexClient {
     ///
     /// Mutations and actions made before auth changes fail if the connection
     /// is lost before they complete, rather than being resent as another user.
+    /// A refreshed token doesn't change auth: one whose claims are the same,
+    /// apart from those such as `exp` that each refresh changes.
     ///
     /// With a query cache, signing out or in as another user deletes the
     /// cached results. A fetcher that fails keeps them, e.g. when offline.
@@ -962,7 +966,14 @@ impl BaseConvexClient {
             ),
             None => (self.outgoing_message_queue.len(), self.next_request_id),
         };
-        self.auth_changed_at = changed_at;
+        // Requests made before `changed_at` fail if the connection is lost
+        // before they complete, so they can't run as someone else. A refreshed
+        // token isn't a change: the mobile SDKs set one whenever the app's
+        // auth provider passes it to `onIdToken`. A failed fetch sets no
+        // token, which is always a change.
+        if !is_same_identity(&self.state.token, &token) {
+            self.auth_changed_at = changed_at;
+        }
         let message = self.state.authenticate(token);
         self.outgoing_message_queue.insert(position, message);
         self.state.auth_fetcher = fetcher;
@@ -1646,6 +1657,103 @@ mod tests {
                 ClientMessage::Mutation { request_id: 1, .. },
             ] if bob == "bob"
         ));
+    }
+
+    /// A fetcher that always returns a JWT with `claims`.
+    fn fetcher_with_claims(claims: serde_json::Value) -> Option<AuthTokenFetcher> {
+        let token = jwt_with_claims(claims);
+        Some(Box::new(move |_| {
+            let token = token.clone();
+            Box::pin(async move { Ok(token) })
+        }))
+    }
+
+    #[tokio::test]
+    async fn test_a_refreshed_token_keeps_pending_requests() {
+        let alice = |exp: i64, organization: &str| {
+            fetcher_with_claims(json!({
+                "iss": "https://auth.example.com",
+                "sub": "alice",
+                "exp": exp,
+                "org_id": organization,
+            }))
+        };
+        let mut client = BaseConvexClient::new();
+        client.set_auth_fetcher(alice(1, "acme")).await;
+        let mut result = client.mutation("messages:send".parse().unwrap(), btreemap! {});
+        // The app's auth provider refreshed her token, and the app set it.
+        client.set_auth_fetcher(alice(2, "acme")).await;
+        let _ = client.resend_ongoing_queries_mutations().await;
+        assert!(result.try_recv().is_err());
+        assert!(matches!(
+            drain(&mut client).last(),
+            Some(ClientMessage::Mutation { request_id: 0, .. })
+        ));
+
+        // She switches organization, so the mutation would change the data of
+        // the wrong one.
+        client.set_auth_fetcher(alice(3, "initech")).await;
+        let _ = client.resend_ongoing_queries_mutations().await;
+        assert_eq!(
+            result.try_recv().unwrap(),
+            FunctionResult::ErrorMessage(AUTH_CHANGED_ERROR.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_first_fetch_fails_requests_made_before_it() {
+        let mut client = BaseConvexClient::new();
+        let mut result = client.mutation("messages:send".parse().unwrap(), btreemap! {});
+        // Nobody is signed in before or after this, but the reconnect then
+        // fetches bob's token.
+        client
+            .set_auth_fetcher(fetcher_refreshing_to(None, "bob"))
+            .await;
+        let _ = client.resend_ongoing_queries_mutations().await;
+        assert_eq!(
+            result.try_recv().unwrap(),
+            FunctionResult::ErrorMessage(AUTH_CHANGED_ERROR.into())
+        );
+    }
+
+    /// A fetcher that returns no token until it's asked to refresh, and then
+    /// `user`'s, like an auth provider that has none stored yet.
+    fn token_only_when_refreshed(user: &str) -> Option<AuthTokenFetcher> {
+        let token = jwt(user);
+        Some(Box::new(move |force_refresh| {
+            let token = if force_refresh {
+                token.clone()
+            } else {
+                AuthenticationToken::None
+            };
+            Box::pin(async move { Ok(token) })
+        }))
+    }
+
+    #[tokio::test]
+    async fn test_requests_made_without_a_token_fail_when_auth_changes() {
+        // Alice signs in, but the client gets no token for her yet, because the
+        // device is offline or her auth provider has none stored.
+        let alices_fetchers: [fn() -> Option<AuthTokenFetcher>; 2] = [
+            || fetcher_refreshing_to(None, "alice"),
+            || token_only_when_refreshed("alice"),
+        ];
+        // She signs out, or bob signs in the same way.
+        let next_fetchers: [fn() -> Option<AuthTokenFetcher>; 2] =
+            [|| None, || token_only_when_refreshed("bob")];
+        for alices_fetcher in alices_fetchers {
+            for next_fetcher in next_fetchers {
+                let mut client = BaseConvexClient::new();
+                client.set_auth_fetcher(alices_fetcher()).await;
+                let mut result = client.mutation("messages:send".parse().unwrap(), btreemap! {});
+                client.set_auth_fetcher(next_fetcher()).await;
+                let _ = client.resend_ongoing_queries_mutations().await;
+                assert_eq!(
+                    result.try_recv().unwrap(),
+                    FunctionResult::ErrorMessage(AUTH_CHANGED_ERROR.into())
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -2483,7 +2591,10 @@ mod tests {
     const DEPLOYMENT_URL: &str = "https://cool-music-123.convex.cloud/";
 
     fn jwt(subject: &str) -> AuthenticationToken {
-        let claims = json!({ "iss": "https://auth.example.com", "sub": subject });
+        jwt_with_claims(json!({ "iss": "https://auth.example.com", "sub": subject }))
+    }
+
+    fn jwt_with_claims(claims: serde_json::Value) -> AuthenticationToken {
         let payload = base64::encode_config(claims.to_string(), base64::URL_SAFE_NO_PAD);
         AuthenticationToken::User(format!("header.{payload}.signature"))
     }
