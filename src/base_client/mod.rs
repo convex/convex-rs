@@ -51,7 +51,10 @@ use request_manager::{
     AUTH_CHANGED_ERROR,
 };
 mod identity;
-use identity::is_same_identity;
+use identity::{
+    is_same_identity,
+    is_someone_else,
+};
 mod query_result;
 pub use query_result::{
     FunctionResult,
@@ -1323,7 +1326,14 @@ impl BaseConvexClient {
         // that conflict with the fresh restart messages.
         self.outgoing_message_queue.clear();
 
+        let previous_token = self.state.token.clone();
         let (state_restart_messages, token_fetched) = self.state.restart(refreshed);
+        // The fetcher can return someone else's token, e.g. after the user
+        // signed out in another app sharing the auth session. The user's
+        // pending requests then fail rather than run as someone else.
+        if is_someone_else(&previous_token, &self.state.token) {
+            self.auth_changed_at = self.next_request_id;
+        }
         let (mut ongoing_mutation_messages, failed_requests) = self
             .request_manager
             .restart(RequestId::new(self.auth_changed_at));
@@ -1331,12 +1341,10 @@ impl BaseConvexClient {
         let state = &self.state;
         self.remote_query_set
             .restart(|query_id| state.query_token(query_id).is_some());
-        // The fresh token may be someone else's, e.g. after the user signed
-        // out in another app sharing the auth session. Only a fetch that
-        // succeeded counts as signing in, as in `set_auth_fetcher`.
-        // Whether `set_token` changed which restored values subscribers are
-        // shown: it deleted the previous owner's, or brought back the ones
-        // `reject_token` hid.
+        // Only a fetch that succeeded counts as signing in, as in
+        // `set_auth_fetcher`. Whether `set_token` changed which restored
+        // values subscribers are shown: it deleted the previous owner's, or
+        // brought back the ones `reject_token` hid.
         let mut restored_values_changed = false;
         if let Some(token_fetched) = token_fetched {
             let had_restored = self.has_restored_results();
@@ -1754,6 +1762,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_reconnecting_as_someone_else_fails_pending_requests() {
+        let mut client = BaseConvexClient::new();
+        client
+            .set_auth_fetcher(fetcher_refreshing_to(Some("alice"), "bob"))
+            .await;
+        let mut alices = client.mutation("messages:send".parse().unwrap(), btreemap! {});
+        let _ = client.resend_ongoing_queries_mutations().await;
+        assert_eq!(
+            alices.try_recv().unwrap(),
+            FunctionResult::ErrorMessage(AUTH_CHANGED_ERROR.into())
+        );
+        // A later reconnect as bob keeps his.
+        let mut bobs = client.mutation("messages:send".parse().unwrap(), btreemap! {});
+        let _ = client.resend_ongoing_queries_mutations().await;
+        assert!(bobs.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_requests_made_after_a_failed_fetch_are_sent_once_it_succeeds() {
+        let mut client = BaseConvexClient::new();
+        // Bob signs in while offline, and his token is fetched on reconnect.
+        client
+            .set_auth_fetcher(fetcher_refreshing_to(None, "bob"))
+            .await;
+        let mut result = client.mutation("messages:send".parse().unwrap(), btreemap! {});
+        let _ = client.resend_ongoing_queries_mutations().await;
+        assert!(result.try_recv().is_err());
     }
 
     #[tokio::test]

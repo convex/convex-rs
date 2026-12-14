@@ -36,6 +36,10 @@
   actions, instead of failing them at the next reconnect with "Authentication
   changed before the request completed". A token counts as refreshed if its
   claims are the same, apart from those such as `exp` that each refresh changes.
+- If a reconnect's refreshed token belongs to someone else, or the auth callback
+  returns no token because the user signed out, the previous user's pending
+  mutations and actions fail with "Authentication changed before the request
+  completed" instead of being sent as the new user.
 - `BaseConvexClient::refresh_auth_token` and
   `resend_ongoing_queries_mutations_with_token` split
   `resend_ongoing_queries_mutations` in two, for callers that keep handling

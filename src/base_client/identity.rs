@@ -76,6 +76,18 @@ pub(super) fn is_same_identity(
     owner(token).is_some() && claims == refreshed_claims
 }
 
+/// Whether `token` belongs to a user and `next` to someone else or to nobody.
+/// `false` if it's unclear.
+pub(super) fn is_someone_else(token: &AuthenticationToken, next: &AuthenticationToken) -> bool {
+    if matches!(token, AuthenticationToken::None) {
+        return false;
+    }
+    let (Some(user), Some(next_user)) = (owner(token), owner(next)) else {
+        return false;
+    };
+    user != next_user
+}
+
 /// The claims in `jwt`, or `None` if it isn't a JWT.
 fn claims(jwt: &str) -> Option<Map<String, JsonValue>> {
     let payload = jwt.split('.').nth(1)?;
@@ -126,6 +138,23 @@ mod tests {
                 "{claim}"
             );
         }
+    }
+
+    #[test]
+    fn test_someone_else_is_another_issuer_or_subject() {
+        let user = |subject: &str, organization: &str| {
+            token(json!({
+                "iss": "https://auth.example.com", "sub": subject, "org_id": organization,
+            }))
+        };
+        let alice = user("alice", "acme");
+        assert!(is_someone_else(&alice, &user("bob", "acme")));
+        assert!(is_someone_else(&alice, &AuthenticationToken::None));
+        assert!(!is_someone_else(&alice, &user("alice", "initech")));
+        assert!(!is_someone_else(&AuthenticationToken::None, &alice));
+        let opaque = AuthenticationToken::User("opaque".into());
+        assert!(!is_someone_else(&opaque, &alice));
+        assert!(!is_someone_else(&alice, &opaque));
     }
 
     #[test]
