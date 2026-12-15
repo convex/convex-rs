@@ -397,6 +397,9 @@ struct RemoteQuerySet {
     /// the previous user's results, if the client had already queued their
     /// token.
     hidden: bool,
+    /// The queries whose result is from an earlier connection, because the
+    /// server hasn't sent one on this connection yet.
+    from_earlier_connection: BTreeSet<QueryId>,
 }
 
 impl RemoteQuerySet {
@@ -406,6 +409,7 @@ impl RemoteQuerySet {
             remote_query_set: Default::default(),
             answered_signed_out: BTreeSet::new(),
             hidden: false,
+            from_earlier_connection: BTreeSet::new(),
         }
     }
 
@@ -426,6 +430,7 @@ impl RemoteQuerySet {
         // connection.
         self.hidden = false;
         self.remote_query_set.retain(|query_id, _| keep(*query_id));
+        self.from_earlier_connection = self.remote_query_set.keys().copied().collect();
     }
 
     fn transition(&mut self, transition: ServerMessage) -> Result<(), ReconnectProtocolReason> {
@@ -454,6 +459,7 @@ impl RemoteQuerySet {
                 | StateModification::QueryFailed { query_id, .. }
                 | StateModification::QueryRemoved { query_id } => *query_id,
             };
+            self.from_earlier_connection.remove(&query_id);
             let removed = matches!(modification, StateModification::QueryRemoved { .. });
             if !removed && end_version.identity == IdentityVersion::default() {
                 self.answered_signed_out.insert(query_id);
@@ -1108,6 +1114,15 @@ impl BaseConvexClient {
                     let latest_results = &self.state.latest_results;
                     if latest_results.user_changes_of_results != latest_results.user_changes {
                         previous_users_updates = self.previous_users_optimistic_updates();
+                        // The server leaves out only the results it has already
+                        // sent on this connection, so results kept from an
+                        // earlier connection are still the previous user's.
+                        let remote_query_set = &mut self.remote_query_set;
+                        for query_id in
+                            std::mem::take(&mut remote_query_set.from_earlier_connection)
+                        {
+                            remote_query_set.remote_query_set.remove(&query_id);
+                        }
                     }
                     let latest_results = &mut self.state.latest_results;
                     latest_results.user_changes_of_results = latest_results.user_changes;
@@ -3610,6 +3625,29 @@ mod tests {
         assert!(client.latest_results().get(&subscriber_id).is_some());
         client.set_auth_fetcher(None).await;
         assert_eq!(client.latest_results().get(&subscriber_id), None);
+    }
+
+    #[tokio::test]
+    async fn test_results_kept_from_the_last_connection_go_when_the_server_answers_a_new_user() {
+        for mut client in [BaseConvexClient::new(), client_with_query_cache(None)] {
+            client.set_auth_fetcher(signed_in_as("alice")).await;
+            let subscriber_id = subscribe_to_counter(&mut client);
+            let query_id = counter_query_id(&client);
+            server_sends(&mut client, query_updated(query_id, 1.0));
+            // After a reconnect, her result stands in until the server sends
+            // the query again. It first answers another one.
+            let _ = client.resend_ongoing_queries_mutations().await;
+            let _ = client.subscribe("other:get".parse().unwrap(), BTreeMap::new());
+            let other_query_id = other_query_id(&client, query_id);
+            server_sends(&mut client, query_updated(other_query_id, 5.0));
+
+            // Bob signs in, and the server's first answer for him is again
+            // for the other query.
+            client.set_auth_fetcher(signed_in_as("bob")).await;
+            server_sends(&mut client, query_updated(other_query_id, 6.0));
+            assert_eq!(client.latest_results().get(&subscriber_id), None);
+            assert_eq!(user_changes(&client), (1, 1));
+        }
     }
 
     #[tokio::test]
