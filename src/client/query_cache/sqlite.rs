@@ -42,7 +42,9 @@ impl SqliteQueryCacheStorage {
     /// This doesn't open the file. `load` and `save` do, creating it and its
     /// directory if needed. The client works without a query cache until
     /// `load` can open it. If the file is damaged or isn't a database, `load`
-    /// deletes it and creates another.
+    /// or `save` deletes it and creates another. So does a `save` before
+    /// `load` has opened the file, if it can't open it: the client saves then
+    /// only to replace results that may be another user's.
     ///
     /// `path` must name a file. SQLite's `:memory:` and `file:` URI
     /// filenames are rejected, because `load` would create a file with that
@@ -86,21 +88,30 @@ impl QueryCacheStorage for SqliteQueryCacheStorage {
 
     fn save(&self, snapshot: &[u8]) -> anyhow::Result<()> {
         let mut connection = self.connection.lock();
-        if let Some(connection) = &*connection {
-            return write_snapshot(connection, snapshot);
-        }
         let open_and_write = || {
             let opened = open_database(&self.path)?;
             write_snapshot(&opened, snapshot)?;
             anyhow::Ok(opened)
         };
+        if let Some(open) = &*connection {
+            let error = match write_snapshot(open, snapshot) {
+                Err(e) if is_damaged(&e) => e,
+                written => return written,
+            };
+            // A damaged page that `load` didn't read, such as a free one,
+            // fails every write, which would leave the results of a user who
+            // signed out in the file for the next run.
+            tracing::warn!("Deleting the query cache, because its database is damaged: {error:?}");
+            *connection = None;
+            delete_database(&self.path)?;
+            *connection = Some(open_and_write()?);
+            return Ok(());
+        }
         // The client calls `save` before `load` has succeeded only to replace
-        // a previous user's results, so a file that can't be opened is
-        // deleted rather than left for a later run to read.
+        // results that may be another user's, so a file that can't be opened
+        // is deleted rather than left for a later run to read.
         let opened = open_and_write().or_else(|e| {
-            tracing::warn!(
-                "Deleting the previous user's query cache, which can't be opened: {e:?}"
-            );
+            tracing::warn!("Deleting the query cache, which can't be opened to replace it: {e:?}");
             delete_database(&self.path)?;
             open_and_write()
         })?;
@@ -346,6 +357,39 @@ mod tests {
             assert_eq!(
                 SqliteQueryCacheStorage::new(&path)?.load()?,
                 Some(b"two".to_vec())
+            );
+            std::fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sqlite_storage_replaces_a_file_whose_damage_only_a_save_finds() -> anyhow::Result<()> {
+        for replacement in [&b"{}"[..], "bob's message ".repeat(2000).as_bytes()] {
+            let path = temp_path("damaged-free-page");
+            let storage = SqliteQueryCacheStorage::new(&path)?;
+            // The snapshot shrinks, which leaves pages on the database's
+            // list of free pages.
+            storage.save("alice's older message ".repeat(10_000).as_bytes())?;
+            storage.save("alice's message ".repeat(500).as_bytes())?;
+            drop(storage);
+            // Bytes 32 to 36 of the header hold the number of the first free
+            // page, counting from 1. `load` doesn't read that page, but a
+            // save that needs a new page does.
+            let mut file = std::fs::read(&path)?;
+            let free_page = u32::from_be_bytes(file[32..36].try_into()?) as usize;
+            assert!(free_page > 1, "no free pages");
+            file[(free_page - 1) * 4096..free_page * 4096].fill(0xff);
+            std::fs::write(&path, file)?;
+
+            // Alice signs out in the next run.
+            let storage = SqliteQueryCacheStorage::new(&path)?;
+            assert!(storage.load()?.is_some());
+            storage.save(replacement)?;
+            drop(storage);
+            assert_eq!(
+                SqliteQueryCacheStorage::new(&path)?.load()?,
+                Some(replacement.to_vec())
             );
             std::fs::remove_file(&path)?;
         }
