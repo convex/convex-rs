@@ -193,7 +193,7 @@ pub async fn worker<T: SyncProtocol>(
             }
             // A callback that returns no token unless asked to refresh, and
             // sets itself again during each refresh, would otherwise be asked
-            // again at once, forever. It waits as after a failed connection.
+            // again at once, forever. The reconnect waits as after a failure.
             let delay = backoff.fail(&mut rand::rng());
             answer_requests_until(
                 tokio::time::sleep(delay),

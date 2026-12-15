@@ -510,7 +510,7 @@ async fn test_reconnect_backs_off_when_each_refresh_sets_a_callback_with_no_toke
     tokio::time::sleep(Duration::from_secs(1)).await;
     // `Backoff` waits a random part of a limit that starts at 100ms and
     // doubles with each refresh, so there are about 5 refreshes in a second.
-    // Without it there were thousands.
+    // Without that wait there were thousands.
     let refreshes = refreshes.load(Ordering::SeqCst);
     assert!((1..30).contains(&refreshes), "{refreshes} refreshes");
     Ok(())

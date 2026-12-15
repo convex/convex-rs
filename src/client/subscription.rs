@@ -236,7 +236,7 @@ impl Stream for QuerySubscription {
             // The client may have deleted the result since `subscribe`
             // returned it, because the user signed out, so the first poll
             // reads every `QueryResults` published since. With a query cache,
-            // that deletes server results too while the client is offline.
+            // signing out offline deletes the server's results too.
             while let task::Poll::Ready(Some(())) = self.poll_current(cx) {}
             if let Some(initial) = self.current.clone() {
                 self.yielded_cached_server_ts = self.current_cached_server_ts;
