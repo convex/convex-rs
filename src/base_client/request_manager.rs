@@ -15,6 +15,10 @@ use crate::{
     FunctionResult,
 };
 
+/// The error of a mutation or action that fails because auth changed after
+/// it was made, so it isn't run as a different user.
+pub const AUTH_CHANGED_ERROR: &str = "Authentication changed before the request completed";
+
 #[derive(Copy, Clone, PartialOrd, Ord, PartialEq, Eq, Debug)]
 pub struct RequestId(u32);
 impl RequestId {
@@ -179,6 +183,24 @@ impl RequestManager {
         }
     }
 
+    /// Fails every ongoing request with an id of `first` or later with
+    /// `error_message`, and returns their ids. For requests whose messages
+    /// are dropped before being written to the WebSocket.
+    pub fn fail_requests_from(
+        &mut self,
+        first: RequestId,
+        error_message: &str,
+    ) -> BTreeSet<RequestId> {
+        let failed = self.ongoing_requests.split_off(&first);
+        failed
+            .into_iter()
+            .map(|(id, (_, sender))| {
+                let _ = sender.send(FunctionResult::ErrorMessage(error_message.to_string()));
+                id
+            })
+            .collect()
+    }
+
     /// Returns the messages to resend after a reconnect, in request order,
     /// and any requests that should be treated as failed.
     ///
@@ -197,7 +219,7 @@ impl RequestManager {
             .iter()
             .filter_map(|(id, (request, _))| {
                 if *id < auth_changed_at && request.status != RequestStatus::Completed {
-                    Some((*id, "Authentication changed before the request completed"))
+                    Some((*id, AUTH_CHANGED_ERROR))
                 } else if request.typ == RequestType::Action && request.sent {
                     Some((*id, "Connection lost while action was in flight"))
                 } else {

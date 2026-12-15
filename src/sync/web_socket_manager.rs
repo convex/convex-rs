@@ -199,6 +199,13 @@ impl WebSocketWorker {
             tracing::debug!("Waiting for base client to acknowledge reconnect");
             loop {
                 let request = worker.internal_receiver.next().await;
+                if request.is_none() {
+                    // The client was dropped while this task was running.
+                    // `WebSocketManager::drop` aborts the task, but that takes
+                    // effect only when the task waits, and `next` now returns
+                    // `None` every time without waiting.
+                    std::future::pending::<()>().await;
+                }
                 // TODO: There is a potential issue where we have multiple queued reconnect
                 // requests in which case max_observed_timestamp might be lower than actually
                 // observed. This is fine since it will never cause errors. Will can fix this
@@ -369,5 +376,45 @@ impl WebSocketInternal {
             .send(message)
             .await
             .context("WebsocketClosedOnSend")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_worker_can_be_stopped_if_the_client_is_dropped_as_the_connection_fails() {
+        let (stopped_sender, stopped) = std::sync::mpsc::channel();
+        // A worker that loops without waiting blocks its thread, so it runs on
+        // another one than the timeout below.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (internal_sender, internal_receiver) = mpsc::unbounded_channel();
+                drop(internal_sender);
+                let (on_response, mut responses) = mpsc::unbounded_channel();
+                let worker = tokio::spawn(WebSocketWorker::run(
+                    // Nothing listens on this port.
+                    "ws://127.0.0.1:1".parse().unwrap(),
+                    on_response,
+                    None,
+                    internal_receiver,
+                    "rust-0.0.0".into(),
+                ));
+                let response = responses.recv().await;
+                assert!(matches!(response, Some(ProtocolResponse::Failure)));
+                // As in `WebSocketManager::drop`.
+                worker.abort();
+                assert!(worker.await.unwrap_err().is_cancelled());
+            });
+            stopped_sender.send(()).unwrap();
+        });
+        stopped
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the worker didn't stop");
     }
 }

@@ -18,6 +18,73 @@
   results to publish.
 - `BaseConvexClient::unsubscribe` and `resend_ongoing_queries_mutations` return
   `Option<QueryResults>`: the results to publish if the call changed them.
+- `subscribe`, `mutation` and `action` are answered while the WebSocket is
+  disconnected, instead of blocking until it reconnects or failing with "channel
+  closed". Their messages are sent, in order, once it connects. They are also
+  answered while an auth callback fetches a token, and sent after it. While
+  `set_auth_callback`'s callback fetches its first token, the client sends
+  nothing and reads no server messages, so subscriptions don't update, in-flight
+  results wait, and a lost connection is only acted on once the fetch ends.
+- Mutations and actions made while an auth callback fetches its first token fail
+  with "Authentication changed before the request completed" if `set_auth` or
+  `set_auth_callback` replaces that sign-in before the token arrives, instead of
+  running as the replacement user.
+- A reconnect stops waiting for an auth callback's token refresh when `set_auth`
+  or `set_auth_callback` replaces the callback, and uses the new token. It asks
+  a new callback to refresh only if that callback returned no token, after
+  waiting as it does between reconnects.
+- Setting a refreshed token for the same user keeps pending mutations and
+  actions, instead of failing them at the next reconnect with "Authentication
+  changed before the request completed". A token counts as refreshed if its
+  claims are the same, apart from those such as `exp` that each refresh changes.
+- If a reconnect's refreshed token belongs to someone else, or the auth callback
+  returns no token because the user signed out, the previous user's pending
+  mutations and actions fail with "Authentication changed before the request
+  completed" instead of being sent as the new user.
+- `ConvexClient::subscribe` and `query` no longer return a result that the server
+  sent a user who has since signed out or been replaced by another. Until the
+  server answers for the new user, the query is loading.
+- When the server answers for a new user, the optimistic updates of the
+  previous user's mutations stop applying, instead of showing over the new
+  user's results until those mutations complete.
+- Dropping a `ConvexClient` just as its connection fails no longer leaves a task
+  that uses a whole thread and keeps the tokio runtime from shutting down.
+- `BaseConvexClient::refresh_auth_token` and
+  `resend_ongoing_queries_mutations_with_token` split
+  `resend_ongoing_queries_mutations` in two, for callers that keep handling
+  requests while the auth fetcher refreshes the token for a new connection.
+- Query cache: `ConvexClientBuilder::with_query_cache(storage, max_bytes)` keeps
+  the latest server result of each query in a `QueryCacheStorage`, so
+  subscriptions in a later run start with the saved result until the server
+  sends a fresh one, including while offline. `is_cached()` and
+  `cached_server_ts()` on `QuerySubscription`, `QueryStateStream` and
+  `QueryResults` tell cached results from the server's. The cache holds one
+  user's results and deletes them when the app signs out or signs in as someone
+  else. Results the server sent that user in this run then go back to loading if
+  the client is disconnected, instead of being shown until it reconnects.
+  `QueryStateStream::user_changed()` tells whether a query went back to loading
+  because its last result is a previous user's. With a query cache, `set_auth`
+  and `set_auth_callback(None)` return after the deletion has been saved to
+  storage, or one save of it has failed, so await them before dropping the
+  client. If the storage can't be read when the client starts, the client works
+  without a cache and restores it once it can. If the app signs in meanwhile
+  and the storage can be written but still not read, the client saves an empty
+  cache for that user over it, since it can't tell whose results it holds.
+  `DEFAULT_QUERY_CACHE_MAX_BYTES` is 2 MB.
+- `SqliteQueryCacheStorage` keeps the query cache in a SQLite file. It needs the
+  new `sqlite` cargo feature, which links the system's SQLite, or
+  `sqlite-bundled`, which compiles SQLite in, as Android needs. Both are off by
+  default. `new` takes a file path and rejects `:memory:` and `file:` URIs. The
+  client opens the file when it starts, and works without a cache while it can't.
+  It replaces a damaged database.
+- With a query cache, optimistic updates see a query as loading until the server
+  has sent its result, even while subscriptions show a cached one. Their changes
+  to that query show once the server has sent it.
+- `BaseConvexClient` gains `with_query_cache`, `take_query_cache_snapshot`,
+  `query_cache_save_failed` and `on_query_cache_owner_change` for callers that
+  save the query cache themselves. `subscribe` and `set_auth_fetcher` can now
+  change query results without returning them, so call
+  `take_unpublished_results` after them too.
 
 # 0.11.1
 
