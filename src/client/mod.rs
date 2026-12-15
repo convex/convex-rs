@@ -551,11 +551,12 @@ impl ConvexClient {
     }
 
     /// Sends `fetcher` to the worker as the client's auth. With a query
-    /// cache, waits until `handle_client_request` in `worker.rs` has applied
-    /// it and `QueryCacheSaver::save` has returned, so a deletion of the
-    /// previous user's cached results has reached storage, or one save of it
-    /// has failed. For fetchers that return a token without waiting, since
-    /// the worker applies the change once the fetcher returns.
+    /// cache, waits until `worker.rs` has applied it (`finish_auth_change`
+    /// signs in, `handle_client_request` signs out) and
+    /// `QueryCacheSaver::save` has returned, so a deletion of the previous
+    /// user's cached results has reached storage, or one save of it has
+    /// failed. For fetchers that return a token without waiting, since the
+    /// worker applies the change once the fetcher returns.
     async fn authenticate_and_save_query_cache(&mut self, fetcher: Option<AuthTokenFetcher>) {
         let (applied_sender, applied) = oneshot::channel();
         let applied_sender = self.query_cache_saver.is_some().then_some(applied_sender);
@@ -1570,6 +1571,34 @@ pub mod tests {
         let _subscription = client.subscribe("q2", btreemap! {}).await?;
         test_protocol.wait_until_n_messages_sent(1).await;
         assert_eq!(sent_auth_and_query_sets(&test_protocol).await, vec![None]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_auth_fetcher_that_never_returns_can_be_replaced_many_times() -> anyhow::Result<()>
+    {
+        let (mut client, test_protocol) = ConvexClient::with_test_protocol().await?;
+        test_protocol.take_sent().await;
+
+        // An offline app signs in again each time it retries, and no callback
+        // returns a token. A worker that waited for each sign-in inside the
+        // wait for the previous one would overflow its stack.
+        for _ in 0..5_000 {
+            let never: crate::client::AuthTokenFetcher =
+                Box::new(|_force_refresh| Box::pin(std::future::pending()));
+            client.set_auth_callback(Some(never)).await;
+        }
+        let _subscription =
+            tokio::time::timeout(Duration::from_secs(5), client.subscribe("q", btreemap! {}))
+                .await
+                .expect("subscribe waited for the auth fetcher")?;
+
+        client.set_auth(Some("bob".into())).await;
+        test_protocol.wait_until_n_messages_sent(2).await;
+        assert_eq!(
+            sent_auth_and_query_sets(&test_protocol).await,
+            vec![Some(AuthenticationToken::User("bob".into())), None]
+        );
         Ok(())
     }
 

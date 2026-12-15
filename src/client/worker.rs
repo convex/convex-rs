@@ -2,6 +2,10 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     future::Future,
+    pin::{
+        pin,
+        Pin,
+    },
     time::Duration,
 };
 
@@ -61,8 +65,8 @@ pub enum ClientRequest {
         mpsc::UnboundedSender<ClientRequest>,
     ),
     Unsubscribe(UnsubscribeRequest),
-    /// The sender, if any, is sent to once the auth change has been applied
-    /// to `BaseConvexClient` or replaced by a later one.
+    /// The sender, if any, is sent to once the auth change, or a later one
+    /// that replaced it, has been applied to `BaseConvexClient`.
     Authenticate(Option<AuthTokenFetcher>, Option<oneshot::Sender<()>>),
     TakeQueryCacheSnapshot(oneshot::Sender<Option<Vec<u8>>>),
     /// The snapshot that `QueryCacheStorage::load` couldn't read when the
@@ -244,14 +248,26 @@ pub async fn worker<T: SyncProtocol>(
                 break None;
             };
             let refreshed = answer_requests_until_auth_changes(
-                refresh.fetched(),
+                pin!(refresh.fetched()),
                 &mut client_request_receiver,
                 &mut base_client,
                 &mut watch_sender,
             )
             .await;
-            if refreshed.is_some() || base_client.has_auth_token() {
-                break refreshed;
+            match refreshed {
+                Ok(refreshed) => break Some(refreshed),
+                Err(auth_change) => {
+                    finish_auth_change(
+                        auth_change,
+                        &mut client_request_receiver,
+                        &mut base_client,
+                        &mut watch_sender,
+                    )
+                    .await
+                },
+            }
+            if base_client.has_auth_token() {
+                break None;
             }
             // A callback that returns no token unless asked to refresh, and
             // sets itself again during each refresh, would otherwise be asked
@@ -309,13 +325,17 @@ async fn _worker_once<T: SyncProtocol>(
             Ok(ServerResponded(true))
         }
         Some(client_request) = client_request_receiver.recv() => {
-            handle_client_request(
-                base_client,
-                watch_sender,
-                client_request_receiver,
-                client_request,
-            )
-            .await;
+            let auth_change =
+                handle_client_request(base_client, watch_sender, client_request).await;
+            if let Some(auth_change) = auth_change {
+                finish_auth_change(
+                    auth_change,
+                    client_request_receiver,
+                    base_client,
+                    watch_sender,
+                )
+                .await;
+            }
             Ok(ServerResponded(false))
         },
         // TODO: this else branch will lead to an infinite loop if both channels
@@ -328,15 +348,15 @@ async fn _worker_once<T: SyncProtocol>(
 /// messages to be sent, so requests are answered while the WebSocket is
 /// disconnected. The messages are sent in order by the next [`communicate`].
 ///
-/// The exception is setting an auth fetcher, which returns once the fetcher
-/// has returned the first token or has been replaced. Requests that arrive
-/// before then are taken from `client_request_receiver` and answered.
+/// Returns the auth change if the request made one. The caller must pass it to
+/// [`finish_auth_change`], because `base_client` returns no messages to send
+/// while a sign-in waits for its token.
+#[must_use = "pass the auth change to `finish_auth_change`"]
 async fn handle_client_request(
     base_client: &mut BaseConvexClient,
     watch_sender: &mut broadcast::Sender<QueryResults>,
-    client_request_receiver: &mut ClientRequestReceiver,
     client_request: ClientRequest,
-) {
+) -> Option<AuthChange> {
     match client_request {
         ClientRequest::Subscribe(query, tx, request_sender) => {
             let SubscribeRequest { udf_path, args } = query;
@@ -355,6 +375,7 @@ async fn handle_client_request(
                 base_client.latest_results(),
             );
             let _ = tx.send(subscription);
+            None
         },
         ClientRequest::Mutation(mutation, tx) => {
             let MutationRequest {
@@ -377,16 +398,19 @@ async fn handle_client_request(
                 Err(e) => Err(e),
             };
             let _ = tx.send(result_receiver);
+            None
         },
         ClientRequest::Action(action, tx) => {
             let ActionRequest { udf_path, args } = action;
             let result_receiver = base_client.action(udf_path, args);
             let _ = tx.send(result_receiver);
+            None
         },
         ClientRequest::Unsubscribe(unsubscribe) => {
             let UnsubscribeRequest { subscriber_id } = unsubscribe;
             let results = base_client.unsubscribe(subscriber_id);
             publish(results, watch_sender);
+            None
         },
         ClientRequest::Authenticate(None, applied) => {
             // Signing out replaces a sign-in still waiting for its token, which
@@ -400,58 +424,84 @@ async fn handle_client_request(
             if let Some(applied) = applied {
                 let _ = applied.send(());
             }
+            Some(AuthChange::SignedOut)
         },
         ClientRequest::Authenticate(Some(fetcher), applied) => {
-            // The fetcher can take as long as the network does, or never
-            // return while the app is offline, so requests are answered
-            // while it runs. `begin_auth_change` makes their messages go out
-            // after the new token.
             let results = base_client.begin_auth_change();
             publish(results, watch_sender);
-            let mut token = fetcher(false);
-            loop {
-                tokio::select! {
-                    token = &mut token => {
-                        base_client.set_auth_fetcher_with_token(fetcher, token);
-                        // Signing in as someone else deletes cached results
-                        // that subscribers were shown.
-                        if let Some(results) = base_client.take_unpublished_results() {
-                            let _ = watch_sender.send(results);
-                        }
-                        break;
-                    },
-                    Some(client_request) = client_request_receiver.recv() => {
-                        let replaces_fetcher =
-                            matches!(client_request, ClientRequest::Authenticate(..));
-                        // Boxed because the future of an async fn can't
-                        // contain itself.
-                        Box::pin(handle_client_request(
-                            base_client,
-                            watch_sender,
-                            client_request_receiver,
-                            client_request,
-                        ))
-                        .await;
-                        // That request set the client's auth, so this
-                        // fetcher's token is for a sign-in that was replaced.
-                        if replaces_fetcher {
-                            break;
-                        }
-                    },
-                }
-            }
-            if let Some(applied) = applied {
-                let _ = applied.send(());
-            }
+            Some(AuthChange::SigningIn { fetcher, applied })
         },
         ClientRequest::TakeQueryCacheSnapshot(tx) => {
             let _ = tx.send(base_client.take_query_cache_snapshot());
+            None
         },
         ClientRequest::RestoreQueryCache(saved) => {
             base_client.restore_query_cache(saved.as_deref());
             publish(base_client.take_unpublished_results(), watch_sender);
+            None
         },
-        ClientRequest::QueryCacheSaveFailed => base_client.query_cache_save_failed(),
+        ClientRequest::QueryCacheSaveFailed => {
+            base_client.query_cache_save_failed();
+            None
+        },
+    }
+}
+
+/// An auth change that a client request made.
+enum AuthChange {
+    SignedOut,
+    SigningIn {
+        /// The client waits for this fetcher's first token.
+        fetcher: AuthTokenFetcher,
+        /// The sender from the [`ClientRequest::Authenticate`] request.
+        applied: Option<oneshot::Sender<()>>,
+    },
+}
+
+/// Waits for a sign-in's first token and applies it. A sign-out is already
+/// complete.
+///
+/// The fetcher can take as long as the network does, or never return while the
+/// app is offline, so requests are answered while it runs.
+/// [`BaseConvexClient::begin_auth_change`] makes their messages go out after
+/// the new token.
+async fn finish_auth_change(
+    mut auth_change: AuthChange,
+    client_request_receiver: &mut ClientRequestReceiver,
+    base_client: &mut BaseConvexClient,
+    watch_sender: &mut broadcast::Sender<QueryResults>,
+) {
+    let mut applied_senders = vec![];
+    // Each sign-in that replaces the one being fetched is another turn of this
+    // loop. Handling it in a nested call would overflow the stack if the app
+    // signs in again enough times before a token arrives.
+    while let AuthChange::SigningIn { fetcher, applied } = auth_change {
+        applied_senders.extend(applied);
+        let token = answer_requests_until_auth_changes(
+            pin!(fetcher(false)),
+            client_request_receiver,
+            base_client,
+            watch_sender,
+        )
+        .await;
+        match token {
+            Ok(token) => {
+                base_client.set_auth_fetcher_with_token(fetcher, token);
+                // Signing in as someone else deletes cached results that
+                // subscribers were shown.
+                let results = base_client.take_unpublished_results();
+                publish(results, watch_sender);
+                break;
+            },
+            // The token being fetched is for a sign-in that no longer applies.
+            Err(replacement) => auth_change = replacement,
+        }
+    }
+    // `set_auth` waits for its sender, and promises its caller that the previous
+    // user's cached results are gone from storage. They stay in the cache until
+    // the last sign-in is applied, so a replaced `set_auth` waits for that too.
+    for applied in applied_senders {
+        let _ = applied.send(());
     }
 }
 
@@ -469,46 +519,47 @@ async fn answer_requests_until<F: Future>(
     base_client: &mut BaseConvexClient,
     watch_sender: &mut broadcast::Sender<QueryResults>,
 ) -> F::Output {
-    tokio::pin!(future);
+    let mut future = pin!(future);
     loop {
-        tokio::select! {
-            output = &mut future => return output,
-            Some(client_request) = client_request_receiver.recv() => {
-                handle_client_request(
+        let output = answer_requests_until_auth_changes(
+            future.as_mut(),
+            client_request_receiver,
+            base_client,
+            watch_sender,
+        )
+        .await;
+        match output {
+            Ok(output) => return output,
+            Err(auth_change) => {
+                finish_auth_change(
+                    auth_change,
+                    client_request_receiver,
                     base_client,
                     watch_sender,
-                    client_request_receiver,
-                    client_request,
                 )
-                .await;
+                .await
             },
         }
     }
 }
 
-/// Like [`answer_requests_until`], but returns `None` and drops `future` as
-/// soon as one of the requests has changed auth.
+/// Awaits `future` while answering client requests. As soon as a request
+/// changes the client's auth, returns that change as an `Err`, with `future`
+/// unfinished. The caller must pass it to [`finish_auth_change`].
 async fn answer_requests_until_auth_changes<F: Future>(
-    future: F,
+    mut future: Pin<&mut F>,
     client_request_receiver: &mut ClientRequestReceiver,
     base_client: &mut BaseConvexClient,
     watch_sender: &mut broadcast::Sender<QueryResults>,
-) -> Option<F::Output> {
-    tokio::pin!(future);
+) -> Result<F::Output, AuthChange> {
     loop {
         tokio::select! {
-            output = &mut future => return Some(output),
+            output = &mut future => return Ok(output),
             Some(client_request) = client_request_receiver.recv() => {
-                let changes_auth = matches!(client_request, ClientRequest::Authenticate(..));
-                handle_client_request(
-                    base_client,
-                    watch_sender,
-                    client_request_receiver,
-                    client_request,
-                )
-                .await;
-                if changes_auth {
-                    return None;
+                let auth_change =
+                    handle_client_request(base_client, watch_sender, client_request).await;
+                if let Some(auth_change) = auth_change {
+                    return Err(auth_change);
                 }
             },
         }
@@ -541,24 +592,16 @@ async fn communicate<P: SyncProtocol>(
         };
         // The send never waits on this worker, since responses are forwarded
         // on an unbounded channel.
-        let mut send_future = protocol.send(modification);
-        let result = loop {
-            tokio::select! {
-                result = &mut send_future => break result,
-                // Sends wait while the WebSocket is disconnected; keep
-                // answering requests so callers aren't blocked until it
-                // reconnects. Their messages queue up behind this one.
-                Some(client_request) = client_request_receiver.recv() => {
-                    handle_client_request(
-                        base_client,
-                        watch_sender,
-                        client_request_receiver,
-                        client_request,
-                    )
-                    .await;
-                }
-            }
-        };
+        // Sends wait while the WebSocket is disconnected; keep answering
+        // requests so callers aren't blocked until it reconnects. Their
+        // messages queue up behind this one.
+        let result = answer_requests_until(
+            protocol.send(modification),
+            client_request_receiver,
+            base_client,
+            watch_sender,
+        )
+        .await;
         // A message whose send failed was dropped without being written.
         if let (Ok(()), Some(request_id)) = (result, request_id) {
             base_client.mark_request_sent(request_id);
@@ -588,25 +631,36 @@ fn handle_protocol_response(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use async_trait::async_trait;
     use convex_sync_types::{
+        AuthenticationToken,
         ClientMessage,
         ServerMessage,
     };
+    use futures::FutureExt;
     use tokio::sync::{
         broadcast,
         mpsc,
         oneshot,
+        Notify,
     };
     use url::Url;
 
     use super::{
         communicate,
+        finish_auth_change,
+        handle_client_request,
         handle_protocol_response,
+        ClientRequest,
         ClientRequestReceiver,
     };
     use crate::{
-        base_client::BaseConvexClient,
+        base_client::{
+            AuthTokenFetcher,
+            BaseConvexClient,
+        },
         sync::{
             ProtocolResponse,
             ReconnectRequest,
@@ -753,6 +807,62 @@ mod tests {
             .await?;
         assert!(result.try_recv().is_err());
         assert_eq!(resent_actions, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_replaced_set_auth_returns_once_its_replacement_is_applied() -> anyhow::Result<()>
+    {
+        let mut base_client = BaseConvexClient::new();
+        let (mut watch_sender, _watch_receiver) = broadcast::channel(1);
+        let (request_sender, requests) = mpsc::unbounded_channel();
+        let mut requests = ClientRequestReceiver::new(requests);
+
+        // `set_auth` returns once `alice_applied_sender` is sent to. Bob's
+        // sign-in replaces alice's while alice's waits for its token.
+        let (alice_applied_sender, mut alice_applied) = oneshot::channel();
+        let alice: AuthTokenFetcher = Box::new(|_| Box::pin(std::future::pending()));
+        let signing_in = handle_client_request(
+            &mut base_client,
+            &mut watch_sender,
+            ClientRequest::Authenticate(Some(alice), Some(alice_applied_sender)),
+        )
+        .await
+        .expect("signing in changes auth");
+        let release = Arc::new(Notify::new());
+        let bob_release = release.clone();
+        let bob: AuthTokenFetcher = Box::new(move |_| {
+            let release = bob_release.clone();
+            Box::pin(async move {
+                release.notified().await;
+                Ok(AuthenticationToken::User("bob".into()))
+            })
+        });
+        assert!(request_sender
+            .send(ClientRequest::Authenticate(Some(bob), None))
+            .is_ok());
+
+        // The first poll takes bob's sign-in and waits for bob's token.
+        // Until that's applied, the cache keeps the previous user's results.
+        let mut finished = Box::pin(finish_auth_change(
+            signing_in,
+            &mut requests,
+            &mut base_client,
+            &mut watch_sender,
+        ));
+        assert!(finished.as_mut().now_or_never().is_none());
+        assert_eq!(
+            alice_applied.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+
+        release.notify_one();
+        finished.await;
+        assert_eq!(
+            base_client.auth_token(),
+            &AuthenticationToken::User("bob".into())
+        );
+        alice_applied.try_recv()?;
         Ok(())
     }
 }
