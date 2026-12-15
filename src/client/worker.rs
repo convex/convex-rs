@@ -191,6 +191,17 @@ pub async fn worker<T: SyncProtocol>(
             if refreshed.is_some() || base_client.has_auth_token() {
                 break refreshed;
             }
+            // A callback that returns no token unless asked to refresh, and
+            // sets itself again during each refresh, would otherwise be asked
+            // again at once, forever. It waits as after a failed connection.
+            let delay = backoff.fail(&mut rand::rng());
+            answer_requests_until(
+                tokio::time::sleep(delay),
+                &mut client_request_receiver,
+                &mut base_client,
+                &mut watch_sender,
+            )
+            .await;
         };
         // Notify watchers of rolled back optimistic updates, and of cached
         // results hidden by an auth error or a different user's fresh token.

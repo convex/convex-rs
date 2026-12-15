@@ -473,6 +473,49 @@ fn auth_callback_that_sets_itself(
     })
 }
 
+/// An auth callback that returns no token unless asked to refresh, and sets
+/// itself again during each refresh, 50ms before it would return a token.
+/// `refreshes` counts the refreshes.
+fn auth_callback_with_no_token_that_sets_itself(
+    client: ConvexClient,
+    refreshes: Arc<AtomicUsize>,
+) -> crate::client::AuthTokenFetcher {
+    Box::new(move |force_refresh| {
+        let (mut client, refreshes) = (client.clone(), refreshes.clone());
+        Box::pin(async move {
+            if !force_refresh {
+                return Ok(AuthenticationToken::None);
+            }
+            refreshes.fetch_add(1, Ordering::SeqCst);
+            let callback =
+                auth_callback_with_no_token_that_sets_itself(client.clone(), refreshes.clone());
+            tokio::spawn(async move { client.set_auth_callback(Some(callback)).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(AuthenticationToken::User("alice".into()))
+        })
+    })
+}
+
+#[tokio::test]
+async fn test_reconnect_backs_off_when_each_refresh_sets_a_callback_with_no_token(
+) -> anyhow::Result<()> {
+    let server = FakeServer::start().await?;
+    let mut client = ConvexClient::new(&server.url()?).await?;
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let callback = auth_callback_with_no_token_that_sets_itself(client.clone(), refreshes.clone());
+    client.set_auth_callback(Some(callback)).await;
+    let connection = server.accept().await?;
+
+    drop(connection);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // `Backoff` waits a random part of a limit that starts at 100ms and
+    // doubles with each refresh, so there are about 5 refreshes in a second.
+    // Without it there were thousands.
+    let refreshes = refreshes.load(Ordering::SeqCst);
+    assert!((1..30).contains(&refreshes), "{refreshes} refreshes");
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_reconnect_finishes_when_the_callback_sets_itself_again() -> anyhow::Result<()> {
     let server = FakeServer::start().await?;

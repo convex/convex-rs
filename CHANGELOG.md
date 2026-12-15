@@ -31,7 +31,8 @@
   running as the replacement user.
 - A reconnect stops waiting for an auth callback's token refresh when `set_auth`
   or `set_auth_callback` replaces the callback, and uses the new token. It asks
-  a new callback to refresh only if that callback returned no token.
+  a new callback to refresh only if that callback returned no token, after
+  waiting as it does between reconnects.
 - Setting a refreshed token for the same user keeps pending mutations and
   actions, instead of failing them at the next reconnect with "Authentication
   changed before the request completed". A token counts as refreshed if its
