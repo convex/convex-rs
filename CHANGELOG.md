@@ -66,8 +66,10 @@
   and `set_auth_callback(None)` return after the deletion has been saved to
   storage, or one save of it has failed, so await them before dropping the
   client. If the storage can't be read when the client starts, the client works
-  without a cache and restores it once it can. `DEFAULT_QUERY_CACHE_MAX_BYTES`
-  is 2 MB.
+  without a cache and restores it once it can. If the app signs in meanwhile
+  and the storage can be written but still not read, the client saves an empty
+  cache for that user over it, since it can't tell whose results it holds.
+  `DEFAULT_QUERY_CACHE_MAX_BYTES` is 2 MB.
 - `SqliteQueryCacheStorage` keeps the query cache in a SQLite file. It needs the
   new `sqlite` cargo feature, which links the system's SQLite, or
   `sqlite-bundled`, which compiles SQLite in, as Android needs. Both are off by

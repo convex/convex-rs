@@ -1760,20 +1760,18 @@ pub mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_results_that_failed_to_load_show_once_they_can_be_read() -> anyhow::Result<()> {
         let storage = storage_with_cached_value_for(Some(user_jwt("alice"))).await?;
-        storage.set_unreadable(true);
+        storage.set_locked(true);
         let (mut client, _test_protocol) =
             ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
         client.set_auth(Some(user_jwt("alice"))).await;
         let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
         assert_eq!(states.next().await, Some(QueryState::Loading));
         tokio::time::sleep(Duration::from_secs(300)).await;
-        assert!(
-            storage.has_cached_value(),
-            "the unread snapshot was saved over"
-        );
 
-        // The phone is unlocked, so the file can be read.
-        storage.set_unreadable(false);
+        // The phone is unlocked, so the file can be read and written. The
+        // client loads it before saving the empty snapshot it has for alice
+        // over it, so her results are kept.
+        storage.set_locked(false);
         assert_eq!(
             tokio::time::timeout(LOAD_RETRY, states.next()).await?,
             Some(QueryState::Result(FunctionResult::Value(10.into())))
@@ -1820,20 +1818,46 @@ pub mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_results_that_failed_to_load_never_show_to_someone_else() -> anyhow::Result<()> {
         let storage = storage_with_cached_value_for(Some(user_jwt("alice"))).await?;
-        storage.set_unreadable(true);
+        storage.set_locked(true);
         let (mut client, _test_protocol) =
             ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
         // Nobody knows yet that the snapshot isn't bob's.
         client.set_auth(Some(user_jwt("bob"))).await;
-        assert!(storage.has_cached_value());
         let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
         assert_eq!(states.next().await, Some(QueryState::Loading));
 
-        storage.set_unreadable(false);
+        storage.set_locked(false);
         assert!(tokio::time::timeout(LOAD_RETRY, states.next())
             .await
             .is_err());
         assert!(!storage.has_cached_value());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_signing_in_replaces_a_snapshot_that_can_be_written_but_not_read(
+    ) -> anyhow::Result<()> {
+        let storage = storage_with_cached_value_for(Some(user_jwt("alice"))).await?;
+        storage.set_unreadable(true);
+        {
+            let (mut client, _test_protocol) =
+                ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+            // The client can't tell whether the snapshot is bob's, so it
+            // replaces it rather than leave it for a later run to show him.
+            // That loses alice's results, and would lose bob's own too.
+            // `set_auth` returns once the replacement is saved.
+            client.set_auth(Some(user_jwt("bob"))).await;
+            assert!(!storage.has_cached_value());
+        }
+
+        // In the next run the file can be read, and bob's token can't be
+        // fetched yet, so nothing says whose results it holds.
+        storage.set_unreadable(false);
+        let (mut client, _test_protocol) =
+            ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
+        let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+        assert_eq!(states.next().await, Some(QueryState::Loading));
+        assert_eq!(state_within_200ms(&mut states).await, None);
         Ok(())
     }
 
@@ -1851,12 +1875,19 @@ pub mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_changing_user_deletes_results_that_failed_to_load() -> anyhow::Result<()> {
         let storage = storage_with_cached_value_for(Some(user_jwt("alice"))).await?;
-        storage.set_unreadable(true);
+        storage.set_locked(true);
         let (mut client, _test_protocol) =
             ConvexClient::with_test_protocol_and_query_cache(Some(storage.clone())).await?;
         client.set_auth(Some(user_jwt("alice"))).await;
-        assert!(storage.has_cached_value());
         client.set_auth(Some(user_jwt("bob"))).await;
+        let mut states = client.subscribe("getValue1", btreemap! {}).await?.states();
+        assert_eq!(states.next().await, Some(QueryState::Loading));
+
+        // Alice's snapshot can be read now, but bob signed in after her.
+        storage.set_locked(false);
+        assert!(tokio::time::timeout(LOAD_RETRY, states.next())
+            .await
+            .is_err());
         assert!(!storage.has_cached_value());
         Ok(())
     }
@@ -1925,6 +1956,7 @@ pub mod tests {
         snapshot: parking_lot::Mutex<Option<Vec<u8>>>,
         failing_saves: std::sync::atomic::AtomicUsize,
         unreadable: std::sync::atomic::AtomicBool,
+        locked: std::sync::atomic::AtomicBool,
     }
 
     impl MemoryStorage {
@@ -1933,6 +1965,13 @@ pub mod tests {
         fn set_unreadable(&self, unreadable: bool) {
             self.unreadable
                 .store(unreadable, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Sets whether both `load` and `save` fail, as they do on iOS for a
+        /// protected file before the phone is first unlocked.
+        fn set_locked(&self, locked: bool) {
+            self.locked
+                .store(locked, std::sync::atomic::Ordering::SeqCst);
         }
 
         /// Whether the saved snapshot has a result for the query `getValue1`.
@@ -1944,15 +1983,18 @@ pub mod tests {
 
     impl QueryCacheStorage for MemoryStorage {
         fn load(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            use std::sync::atomic::Ordering;
+            anyhow::ensure!(!self.locked.load(Ordering::SeqCst), "file is locked");
             anyhow::ensure!(
-                !self.unreadable.load(std::sync::atomic::Ordering::SeqCst),
-                "file is locked"
+                !self.unreadable.load(Ordering::SeqCst),
+                "file can't be read"
             );
             Ok(self.snapshot.lock().clone())
         }
 
         fn save(&self, snapshot: &[u8]) -> anyhow::Result<()> {
             use std::sync::atomic::Ordering;
+            anyhow::ensure!(!self.locked.load(Ordering::SeqCst), "file is locked");
             let failing =
                 self.failing_saves
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));

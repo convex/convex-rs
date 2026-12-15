@@ -51,15 +51,19 @@ pub trait QueryCacheStorage: Send + Sync + 'static {
     /// calls this again until it succeeds, waiting up to 30 seconds in
     /// between. Subscriptions then get the cached results of queries that are
     /// still loading. On iOS, a file can't be read before the phone is first
-    /// unlocked, though an app can be launched in the background.
+    /// unlocked, though an app can be launched in the background. If the app
+    /// signs in meanwhile and this still fails, the client saves an empty
+    /// snapshot for that user, since it can't tell whose results the saved one
+    /// holds.
     fn load(&self) -> anyhow::Result<Option<Vec<u8>>>;
 
     /// Replace the saved snapshot with `snapshot`.
     ///
     /// The client calls this before [`load`](Self::load) has succeeded only if
-    /// the app signed out or in as someone else. The saved results are then a
-    /// previous user's, so replace them even if they can't be read. Otherwise
-    /// a later run that can read them shows them to someone else.
+    /// the app signed out or in as someone else, or signed in and `load` still
+    /// failed. Replace the saved results even if they can't be read: they may
+    /// be another user's, and a later run that can read them would show them
+    /// to the user signed in now.
     fn save(&self, snapshot: &[u8]) -> anyhow::Result<()>;
 }
 
@@ -134,7 +138,9 @@ impl QueryCacheSaver {
 /// notified or a [`QueryCacheSaver::save`] arrives on `save_requests`.
 ///
 /// `unread` is whether [`load`] failed when the client was created. This then
-/// calls it again until it succeeds, and has the client restore the snapshot.
+/// calls it again before each save, and has the client restore the snapshot,
+/// until it succeeds or a snapshot the client returned meanwhile has been
+/// saved over the unread one.
 async fn save_periodically(
     storage: Arc<dyn QueryCacheStorage>,
     request_sender: mpsc::UnboundedSender<ClientRequest>,
@@ -165,6 +171,28 @@ async fn save_periodically(
         while let Ok(saved) = save_requests.try_recv() {
             waiting.push(saved);
         }
+        let mut failed = false;
+        // While the saved snapshot hasn't been read, the client returns a
+        // snapshot only to save over it. Loading first means a snapshot that
+        // can be read now is restored rather than replaced, so a user who
+        // signed in keeps their own cached results.
+        if unread {
+            match load(storage.clone()).await {
+                Ok(saved) => {
+                    unread = false;
+                    if request_sender
+                        .send(ClientRequest::RestoreQueryCache(saved))
+                        .is_err()
+                    {
+                        return;
+                    }
+                },
+                Err(e) => {
+                    tracing::debug!("Failed to load the query cache again: {e:?}");
+                    failed = true;
+                },
+            }
+        }
         let (tx, rx) = oneshot::channel();
         if request_sender
             .send(ClientRequest::TakeQueryCacheSnapshot(tx))
@@ -175,10 +203,12 @@ async fn save_periodically(
         let Ok(snapshot) = rx.await else {
             return;
         };
-        // The client returns a snapshot before the saved one has been read
-        // only to replace it, because the app signed out or in as someone
-        // else.
-        unread &= snapshot.is_none();
+        // A snapshot taken while `unread` is still set replaces the unread
+        // one, so a copy is kept to restore once it's saved.
+        let replacement = match &snapshot {
+            Some(snapshot) if unread => Some(snapshot.clone()),
+            _ => None,
+        };
         let saved = match snapshot {
             Some(snapshot) => save(storage.clone(), snapshot).await,
             // The cache is unchanged since the last save that succeeded.
@@ -189,7 +219,7 @@ async fn save_periodically(
         for saved in waiting.drain(..) {
             let _ = saved.send(());
         }
-        let failed = match saved {
+        match saved {
             Err(e) => {
                 tracing::warn!("Failed to save the query cache: {e:?}");
                 // `take_query_cache_snapshot` returns a snapshot only when
@@ -201,26 +231,24 @@ async fn save_periodically(
                 {
                     return;
                 }
-                true
+                failed = true;
             },
-            Ok(()) if unread => match load(storage.clone()).await {
-                Ok(saved) => {
+            Ok(()) => {
+                if let Some(snapshot) = replacement {
+                    // Storage holds `snapshot` now, so it's restored as if
+                    // `load` had returned it. This does nothing if the
+                    // client replaced its cache when the user changed.
                     unread = false;
+                    failed = false;
                     if request_sender
-                        .send(ClientRequest::RestoreQueryCache(saved))
+                        .send(ClientRequest::RestoreQueryCache(Some(snapshot)))
                         .is_err()
                     {
                         return;
                     }
-                    false
-                },
-                Err(e) => {
-                    tracing::debug!("Failed to load the query cache again: {e:?}");
-                    true
-                },
+                }
             },
-            Ok(()) => false,
-        };
+        }
         if !failed {
             backoff.reset();
             continue;

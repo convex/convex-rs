@@ -676,7 +676,12 @@ impl BaseConvexClient {
     /// Until then
     /// [`take_query_cache_snapshot`](Self::take_query_cache_snapshot())
     /// returns `None`, so the caller doesn't save over the snapshot, unless
-    /// the app signs out or in as someone else.
+    /// the app signs out or in as someone else, or signs in for the first
+    /// time. For a first sign-in it returns an empty snapshot owned by that
+    /// user: whose results the unread snapshot holds is unknown, so a later
+    /// run mustn't show them. Before saving that, load the snapshot again and,
+    /// if it can be read now, pass it to `restore_query_cache` instead, which
+    /// keeps its results if they're that user's.
     pub(crate) fn with_unread_query_cache(deployment_url: &str, max_bytes: usize) -> Self {
         let mut client = Self::new();
         client.unread_query_cache = Some(UnreadQueryCache::new(deployment_url, max_bytes));
@@ -695,7 +700,7 @@ impl BaseConvexClient {
         let Some(unread) = self.unread_query_cache.take() else {
             return;
         };
-        let mut query_cache = unread.read(saved);
+        let (mut query_cache, owner_changed) = unread.read(saved);
         query_cache.set_token(&self.state.token, false);
         // Results the server has sent in this run are shown rather than
         // restored ones, and those for the current user are saved.
@@ -716,6 +721,12 @@ impl BaseConvexClient {
             self.record_cached_queries(&answered, version.ts.into());
         }
         self.unpublished_results |= self.on_query_result_changes(BTreeSet::new());
+        // `UnreadQueryCache::read` deleted the snapshot's results because
+        // they aren't those of the user who signed in, so they should leave
+        // storage now rather than at the next periodic save.
+        if let (true, Some(callback)) = (owner_changed, &self.on_query_cache_owner_change) {
+            callback();
+        }
     }
 
     /// Update state to be subscribed to a query and add subscription request to
@@ -1296,6 +1307,9 @@ impl BaseConvexClient {
     /// [`query_cache_save_failed`](Self::query_cache_save_failed()), or the
     /// results stay unsaved until they next change.
     pub fn take_query_cache_snapshot(&mut self) -> Option<Vec<u8>> {
+        if let Some(unread) = &mut self.unread_query_cache {
+            return unread.snapshot();
+        }
         self.query_cache.as_mut()?.snapshot()
     }
 
@@ -1306,6 +1320,9 @@ impl BaseConvexClient {
         if let Some(query_cache) = &mut self.query_cache {
             query_cache.save_failed();
         }
+        if let Some(unread) = &mut self.unread_query_cache {
+            unread.save_failed();
+        }
     }
 
     /// Have `callback` called each time the query cache's user changes: the
@@ -1313,8 +1330,10 @@ impl BaseConvexClient {
     /// previous user's cached results, so the caller should save
     /// [`take_query_cache_snapshot`](Self::take_query_cache_snapshot()) right
     /// away rather than on its usual schedule, or a process that exits first
-    /// leaves them in storage. The callback runs inside the call that changed
-    /// auth, so it should only signal the code that saves.
+    /// leaves them in storage. It's also called when the app signs in while
+    /// the saved snapshot can't be read, for the same reason. The callback
+    /// runs inside the call that changed auth, so it should only signal the
+    /// code that saves.
     pub fn on_query_cache_owner_change(&mut self, callback: Box<dyn Fn() + Send + Sync>) {
         self.on_query_cache_owner_change = Some(callback);
     }
@@ -1343,7 +1362,14 @@ impl BaseConvexClient {
         if signed_in {
             self.state.signed_in_token = token.clone();
         }
-        if let (true, Some(callback)) = (owner_changed, &self.on_query_cache_owner_change) {
+        let unread_snapshot_to_replace = self
+            .unread_query_cache
+            .as_ref()
+            .is_some_and(UnreadQueryCache::has_snapshot);
+        if let (true, Some(callback)) = (
+            owner_changed || unread_snapshot_to_replace,
+            &self.on_query_cache_owner_change,
+        ) {
             callback();
         }
         if user_changed {
@@ -1629,6 +1655,10 @@ mod tests {
     use std::{
         str::FromStr,
         sync::{
+            atomic::{
+                AtomicUsize,
+                Ordering,
+            },
             Arc,
             Mutex,
         },
@@ -3736,7 +3766,10 @@ mod tests {
         };
         server_sends(&mut client, failed);
         let other = client.subscribe("other:get".parse().unwrap(), BTreeMap::new());
-        assert_eq!(client.take_query_cache_snapshot(), None);
+        // `save_periodically` would save this only if loading the unread
+        // snapshot failed again.
+        let empty = String::from_utf8(client.take_query_cache_snapshot().unwrap()).unwrap();
+        assert!(empty.contains("alice") && !empty.contains("get"), "{empty}");
 
         client.restore_query_cache(Some(&saved));
         let results = client.take_unpublished_results().unwrap();
@@ -3795,10 +3828,59 @@ mod tests {
         client
             .set_auth_fetcher(fetcher_refreshing_to(Some("alice"), "bob"))
             .await;
-        // The snapshot may be alice's, so it's kept.
+        // The snapshot may be alice's, so it's replaced only if it still can't
+        // be read when `save_periodically` next loads it.
+        let empty = String::from_utf8(client.take_query_cache_snapshot().unwrap()).unwrap();
+        assert!(empty.contains("alice"), "{empty}");
         assert_eq!(client.take_query_cache_snapshot(), None);
         let _ = client.resend_ongoing_queries_mutations().await;
-        assert!(client.take_query_cache_snapshot().is_some());
+        let replacement = String::from_utf8(client.take_query_cache_snapshot().unwrap()).unwrap();
+        assert!(replacement.contains("bob"), "{replacement}");
+    }
+
+    #[tokio::test]
+    async fn test_an_unsaved_empty_snapshot_for_the_user_signed_in_is_returned_again() {
+        let mut client = BaseConvexClient::with_unread_query_cache(
+            DEPLOYMENT_URL,
+            DEFAULT_QUERY_CACHE_MAX_BYTES,
+        );
+        let save_requests = Arc::new(AtomicUsize::new(0));
+        let counter = save_requests.clone();
+        client.on_query_cache_owner_change(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        client.set_auth_fetcher(signed_in_as("alice")).await;
+        assert_eq!(save_requests.load(Ordering::SeqCst), 1);
+        let empty = client.take_query_cache_snapshot().unwrap();
+        client.query_cache_save_failed();
+        assert_eq!(client.take_query_cache_snapshot(), Some(empty));
+        assert_eq!(client.take_query_cache_snapshot(), None);
+        // A refreshed token is the same user's, so there's nothing new to save.
+        let _ = client.resend_ongoing_queries_mutations().await;
+        assert_eq!(client.take_query_cache_snapshot(), None);
+        assert_eq!(save_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_a_snapshot_read_late_asks_to_save_the_deletion_of_someone_elses_results() {
+        let saved = cache_counter(signed_in_as("alice"), 1.0).await;
+        for (user, deleted) in [("alice", false), ("bob", true)] {
+            let mut client = BaseConvexClient::with_unread_query_cache(
+                DEPLOYMENT_URL,
+                DEFAULT_QUERY_CACHE_MAX_BYTES,
+            );
+            client.set_auth_fetcher(signed_in_as(user)).await;
+            let _ = client.take_query_cache_snapshot();
+            let save_requests = Arc::new(AtomicUsize::new(0));
+            let counter = save_requests.clone();
+            client.on_query_cache_owner_change(Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }));
+            client.restore_query_cache(Some(&saved));
+            assert_eq!(save_requests.load(Ordering::SeqCst) == 1, deleted, "{user}");
+            let snapshot = client.take_query_cache_snapshot();
+            assert_eq!(snapshot.is_some(), deleted, "{user}");
+        }
     }
 
     #[tokio::test]

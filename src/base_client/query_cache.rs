@@ -325,12 +325,17 @@ impl QueryCache {
 /// an app launched before the phone is first unlocked can't read its files.
 ///
 /// Meanwhile the client works as it does without a query cache, and the
-/// snapshot is kept because it may hold the current user's results.
+/// snapshot is kept because it may hold the current user's results. Once a
+/// user signs in, [`snapshot`](Self::snapshot) returns an empty snapshot owned
+/// by them, to save over the unread one if it still can't be read.
 pub(super) struct UnreadQueryCache {
     deployment_url: String,
     max_bytes: usize,
     /// The token of the user who signed in since the client started, if any.
     signed_in: Option<AuthenticationToken>,
+    /// Whether [`snapshot`](Self::snapshot) returns the empty snapshot owned
+    /// by the user in `signed_in`, which hasn't been saved yet.
+    empty_snapshot_due: bool,
 }
 
 impl UnreadQueryCache {
@@ -339,6 +344,7 @@ impl UnreadQueryCache {
             deployment_url: deployment_url.to_owned(),
             max_bytes,
             signed_in: None,
+            empty_snapshot_due: false,
         }
     }
 
@@ -363,6 +369,9 @@ impl UnreadQueryCache {
                 .as_ref()
                 .is_none_or(|previous| *previous == owner(token))
         {
+            // Whose results the unread snapshot holds is unknown, so a later
+            // run that reads it can't tell whether this user may see them.
+            self.empty_snapshot_due |= previous_owner.is_none();
             self.signed_in = Some(token.clone());
             return None;
         }
@@ -371,15 +380,43 @@ impl UnreadQueryCache {
         Some(cache)
     }
 
+    /// Whether [`snapshot`](Self::snapshot) has an empty snapshot to return.
+    pub(super) fn has_snapshot(&self) -> bool {
+        self.empty_snapshot_due
+    }
+
+    /// An empty snapshot owned by the user who signed in, the first time
+    /// this is called after they did, and again after
+    /// [`save_failed`](Self::save_failed). Load the unread snapshot again
+    /// before saving this over it: if it can be read,
+    /// [`read`](Self::read) keeps its results when they're this user's.
+    pub(super) fn snapshot(&mut self) -> Option<Vec<u8>> {
+        if !std::mem::take(&mut self.empty_snapshot_due) {
+            return None;
+        }
+        let mut cache = QueryCache::new(&self.deployment_url, self.max_bytes, None);
+        cache.set_token(self.signed_in.as_ref()?, true);
+        cache.snapshot()
+    }
+
+    /// The empty snapshot last returned by [`snapshot`](Self::snapshot)
+    /// wasn't saved, so the next call returns it again.
+    pub(super) fn save_failed(&mut self) {
+        self.empty_snapshot_due = self.signed_in.is_some();
+    }
+
     /// The cache restored from `saved`, the snapshot that can be read after
     /// all, without its results if they aren't those of the user who signed in
-    /// meanwhile.
-    pub(super) fn read(self, saved: Option<&[u8]>) -> QueryCache {
+    /// meanwhile. Also returns whether that deleted them, as
+    /// [`QueryCache::set_token`] does, so the caller can save the deletion
+    /// right away.
+    pub(super) fn read(self, saved: Option<&[u8]>) -> (QueryCache, bool) {
         let mut cache = QueryCache::new(&self.deployment_url, self.max_bytes, saved);
-        if let Some(token) = &self.signed_in {
-            cache.set_token(token, true);
-        }
-        cache
+        let owner_changed = match &self.signed_in {
+            Some(token) => cache.set_token(token, true),
+            None => false,
+        };
+        (cache, owner_changed)
     }
 }
 
