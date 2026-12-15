@@ -2577,6 +2577,52 @@ pub mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_first_poll_after_signing_out_offline_doesnt_yield_the_servers_result(
+    ) -> anyhow::Result<()> {
+        let (mut client, mut test_protocol) = ConvexClient::with_test_protocol_and_query_cache(
+            Some(Arc::new(MemoryStorage::default())),
+        )
+        .await?;
+        client.set_auth(Some(user_jwt("alice"))).await;
+        let subscription = client.subscribe("getValue1", btreemap! {}).await?;
+        let (mut transition, _) = fake_transition(
+            StateVersion::initial(),
+            vec![(subscription.query_id(), 10.into())],
+        );
+        // The server answers as alice, whose token the client sent.
+        if let ServerMessage::Transition { end_version, .. } = &mut transition {
+            end_version.identity.incr();
+        }
+        test_protocol.fake_server_response(transition).await?;
+        let mut states = subscription.states();
+        let alices_result = QueryState::Result(FunctionResult::Value(10.into()));
+        while state_within_200ms(&mut states).await != Some(alices_result.clone()) {}
+        // The connection is lost, and the server doesn't answer again.
+        test_protocol
+            .fake_server_response(ServerMessage::FatalError {
+                error_message: "connection lost".into(),
+            })
+            .await?;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        // `subscribe` returns alice's result, which signing out deletes,
+        // since the client is offline.
+        let mut results = client.subscribe("getValue1", btreemap! {}).await?;
+        client.set_auth(None).await;
+        assert_eq!(
+            state_within_200ms(&mut states).await,
+            Some(QueryState::Loading)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), results.next())
+                .await
+                .is_err(),
+            "alice's result was yielded after she signed out"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_states_yield_when_the_server_confirms_a_cached_result() -> anyhow::Result<()> {
         let storage = storage_with_cached_value().await?;
         let (mut client, mut test_protocol) =

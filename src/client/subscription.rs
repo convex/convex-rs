@@ -54,8 +54,9 @@ pub struct QuerySubscription {
     /// `watch`, or when [`ConvexClient::subscribe`] returned if none was read
     /// yet. `None` means the query is loading.
     pub(super) current: Option<FunctionResult>,
-    /// Whether the [`Stream`]<[`FunctionResult`]> has yet to yield the result
-    /// the subscription started with.
+    /// Whether the [`Stream`]<[`FunctionResult`]> has yet to be polled. Its
+    /// first poll yields the query's latest result without waiting for a
+    /// change, if it has one.
     pub(super) yield_initial: bool,
     /// The server timestamp of `current`, if it was restored from the query
     /// cache.
@@ -232,11 +233,11 @@ impl Stream for QuerySubscription {
         cx: &mut task::Context<'_>,
     ) -> task::Poll<Option<Self::Item>> {
         if std::mem::take(&mut self.yield_initial) {
-            // The client may have deleted a cached result since `subscribe`
-            // returned it, because the user signed out.
-            if self.current_cached_server_ts.is_some() {
-                let _ = self.poll_current(cx);
-            }
+            // The client may have deleted the result since `subscribe`
+            // returned it, because the user signed out, so the first poll
+            // reads every `QueryResults` published since. With a query cache,
+            // that deletes server results too while the client is offline.
+            while let task::Poll::Ready(Some(())) = self.poll_current(cx) {}
             if let Some(initial) = self.current.clone() {
                 self.yielded_cached_server_ts = self.current_cached_server_ts;
                 return task::Poll::Ready(Some(initial));
