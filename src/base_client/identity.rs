@@ -1,6 +1,6 @@
-//! Who an auth token belongs to, as its JWT says. The JWT isn't verified here,
-//! because the server does that: this only decides which saved results to show
-//! and which requests to send again.
+//! Who an auth token belongs to, as its JWT says. The server verifies the JWT.
+//! Here its claims only decide which saved results to show and which requests
+//! to send again.
 use convex_sync_types::AuthenticationToken;
 use serde_json::{
     Map,
@@ -84,8 +84,11 @@ pub(super) fn is_same_user(token: &AuthenticationToken, next: &AuthenticationTok
 }
 
 /// Whether `token` belongs to a user and `next` to someone else or to nobody.
-/// `false` if it's unclear.
-pub(super) fn is_someone_else(token: &AuthenticationToken, next: &AuthenticationToken) -> bool {
+///
+/// `false` if either is a token without an issuer and a subject, which the
+/// server rejects. Also `false` if `token` is no token, since requests made
+/// without one can be those of a user whose token couldn't be fetched yet.
+pub(crate) fn is_someone_else(token: &AuthenticationToken, next: &AuthenticationToken) -> bool {
     if matches!(token, AuthenticationToken::None) {
         return false;
     }

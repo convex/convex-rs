@@ -19,11 +19,13 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::{
     base_client::{
+        is_someone_else,
         AuthTokenFetcher,
         BaseConvexClient,
         OptimisticUpdate,
         StartedMutation,
         SubscriberId,
+        AUTH_CHANGED_ERROR,
     },
     client::{
         QueryResults,
@@ -91,13 +93,73 @@ pub struct UnsubscribeRequest {
     pub subscriber_id: SubscriberId,
 }
 
+/// Receives the app's requests, in the order it made them.
+struct ClientRequestReceiver {
+    requests: mpsc::UnboundedReceiver<ClientRequest>,
+    /// How many of `requests` the app made before a reconnect changed the user.
+    from_previous_user: usize,
+}
+
+impl ClientRequestReceiver {
+    fn new(requests: mpsc::UnboundedReceiver<ClientRequest>) -> Self {
+        Self {
+            requests,
+            from_previous_user: 0,
+        }
+    }
+
+    /// Makes [`recv`](Self::recv) fail the mutations and actions that are
+    /// waiting now. Call it when a reconnect has changed the user, because
+    /// the app made them while the previous user was signed in.
+    fn fail_waiting_requests(&mut self) {
+        self.from_previous_user = self.requests.len();
+    }
+
+    /// Waits for the next request, other than those that
+    /// [`fail_waiting_requests`](Self::fail_waiting_requests) fails.
+    async fn recv(&mut self) -> Option<ClientRequest> {
+        loop {
+            let request = self.requests.recv().await?;
+            if self.from_previous_user == 0 {
+                return Some(request);
+            }
+            self.from_previous_user -= 1;
+            let auth_changed = || {
+                let (sender, receiver) = oneshot::channel();
+                let _ = sender.send(FunctionResult::ErrorMessage(AUTH_CHANGED_ERROR.into()));
+                receiver
+            };
+            match request {
+                ClientRequest::Mutation(_, tx) => {
+                    let _ = tx.send(Ok(auth_changed()));
+                },
+                ClientRequest::Action(_, tx) => {
+                    let _ = tx.send(auth_changed());
+                },
+                ClientRequest::Authenticate(..) => {
+                    // The app made the requests after this one for the user it
+                    // signs in.
+                    self.from_previous_user = 0;
+                    return Some(request);
+                },
+                ClientRequest::Subscribe(..)
+                | ClientRequest::Unsubscribe(_)
+                | ClientRequest::TakeQueryCacheSnapshot(_)
+                | ClientRequest::RestoreQueryCache(_)
+                | ClientRequest::QueryCacheSaveFailed => return Some(request),
+            }
+        }
+    }
+}
+
 pub async fn worker<T: SyncProtocol>(
     mut protocol_response_receiver: mpsc::UnboundedReceiver<ProtocolResponse>,
-    mut client_request_receiver: mpsc::UnboundedReceiver<ClientRequest>,
+    client_request_receiver: mpsc::UnboundedReceiver<ClientRequest>,
     mut watch_sender: broadcast::Sender<QueryResults>,
     mut base_client: BaseConvexClient,
     mut protocol_manager: T,
 ) -> Infallible {
+    let mut client_request_receiver = ClientRequestReceiver::new(client_request_receiver);
     let mut backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
     loop {
         let e = loop {
@@ -203,11 +265,18 @@ pub async fn worker<T: SyncProtocol>(
             )
             .await;
         };
+        let previous_token = base_client.auth_token().clone();
         // Notify watchers of rolled back optimistic updates, and of cached
         // results hidden by an auth error or a different user's fresh token.
         let results = base_client.resend_ongoing_queries_mutations_with_token(refreshed);
         let hidden_results = base_client.take_unpublished_results();
         publish(results.or(hidden_results), &mut watch_sender);
+        // `resend_ongoing_queries_mutations_with_token` failed the previous
+        // user's requests that `base_client` already had. The app can have made
+        // more just before the auth callback returned.
+        if is_someone_else(&previous_token, base_client.auth_token()) {
+            client_request_receiver.fail_waiting_requests();
+        }
         // We'll flush messages from base_client inside the next call to
         // `_worker_once`.
     }
@@ -218,7 +287,7 @@ struct ServerResponded(bool);
 
 async fn _worker_once<T: SyncProtocol>(
     protocol_response_receiver: &mut mpsc::UnboundedReceiver<ProtocolResponse>,
-    client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
+    client_request_receiver: &mut ClientRequestReceiver,
     watch_sender: &mut broadcast::Sender<QueryResults>,
     base_client: &mut BaseConvexClient,
     protocol_manager: &mut T,
@@ -265,7 +334,7 @@ async fn _worker_once<T: SyncProtocol>(
 async fn handle_client_request(
     base_client: &mut BaseConvexClient,
     watch_sender: &mut broadcast::Sender<QueryResults>,
-    client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
+    client_request_receiver: &mut ClientRequestReceiver,
     client_request: ClientRequest,
 ) {
     match client_request {
@@ -396,7 +465,7 @@ fn publish(results: Option<QueryResults>, watch_sender: &mut broadcast::Sender<Q
 /// Awaits `future` while answering client requests, and returns its output.
 async fn answer_requests_until<F: Future>(
     future: F,
-    client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
+    client_request_receiver: &mut ClientRequestReceiver,
     base_client: &mut BaseConvexClient,
     watch_sender: &mut broadcast::Sender<QueryResults>,
 ) -> F::Output {
@@ -421,7 +490,7 @@ async fn answer_requests_until<F: Future>(
 /// soon as one of the requests has changed auth.
 async fn answer_requests_until_auth_changes<F: Future>(
     future: F,
-    client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
+    client_request_receiver: &mut ClientRequestReceiver,
     base_client: &mut BaseConvexClient,
     watch_sender: &mut broadcast::Sender<QueryResults>,
 ) -> Option<F::Output> {
@@ -451,7 +520,7 @@ async fn answer_requests_until_auth_changes<F: Future>(
 async fn communicate<P: SyncProtocol>(
     base_client: &mut BaseConvexClient,
     protocol_response_receiver: &mut mpsc::UnboundedReceiver<ProtocolResponse>,
-    client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
+    client_request_receiver: &mut ClientRequestReceiver,
     watch_sender: &mut broadcast::Sender<QueryResults>,
     protocol: &mut P,
 ) -> Result<(), ReconnectProtocolReason> {
@@ -534,6 +603,7 @@ mod tests {
     use super::{
         communicate,
         handle_protocol_response,
+        ClientRequestReceiver,
     };
     use crate::{
         base_client::BaseConvexClient,
@@ -611,12 +681,12 @@ mod tests {
             sends: 0,
         };
         let (mut watch_sender, _watch_receiver) = broadcast::channel(1);
-        let (_request_sender, mut request_receiver) = mpsc::unbounded_channel();
+        let (_request_sender, request_receiver) = mpsc::unbounded_channel();
 
         let mut failed = communicate(
             &mut base_client,
             &mut response_receiver,
-            &mut request_receiver,
+            &mut ClientRequestReceiver::new(request_receiver),
             &mut watch_sender,
             &mut protocol,
         )

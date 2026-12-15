@@ -45,16 +45,16 @@ use crate::{
 };
 
 mod request_manager;
+pub(crate) use request_manager::AUTH_CHANGED_ERROR;
 use request_manager::{
     RequestId,
     RequestManager,
-    AUTH_CHANGED_ERROR,
 };
 mod identity;
+pub(crate) use identity::is_someone_else;
 use identity::{
     is_same_identity,
     is_same_user,
-    is_someone_else,
 };
 mod query_result;
 pub use query_result::{
@@ -1292,6 +1292,11 @@ impl BaseConvexClient {
             token: fetcher(true),
             fetcher_generation: self.state.fetcher_generation,
         })
+    }
+
+    /// The token the client last authenticated with.
+    pub(crate) fn auth_token(&self) -> &AuthenticationToken {
+        &self.state.token
     }
 
     /// Whether the client has a token to authenticate with, which the server
