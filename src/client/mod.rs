@@ -50,6 +50,7 @@ use crate::{
     },
     sync::{
         web_socket_manager::WebSocketManager,
+        ReconnectSignal,
         SyncProtocol,
         WebSocketState,
     },
@@ -57,6 +58,8 @@ use crate::{
     FunctionResult,
 };
 
+#[cfg(test)]
+mod reconnect_tests;
 pub mod subscription;
 mod worker;
 
@@ -94,6 +97,7 @@ pub struct ConvexClient {
     listen_handle: Option<Arc<JoinHandle<Infallible>>>,
     request_sender: mpsc::UnboundedSender<ClientRequest>,
     watch_receiver: broadcast::Receiver<QueryResults>,
+    reconnect_signal: Arc<ReconnectSignal>,
 }
 
 /// Clone the [`ConvexClient`], sharing the connection and outstanding
@@ -104,6 +108,7 @@ impl Clone for ConvexClient {
             listen_handle: self.listen_handle.clone(),
             request_sender: self.request_sender.clone(),
             watch_receiver: self.watch_receiver.resubscribe(),
+            reconnect_signal: self.reconnect_signal.clone(),
         }
     }
 }
@@ -152,12 +157,14 @@ impl ConvexClient {
         let (watch_sender, watch_receiver) = broadcast::channel(1);
 
         let base_client = BaseConvexClient::new();
+        let reconnect_signal = ReconnectSignal::new();
 
         let protocol = WebSocketManager::open(
             ws_url,
             response_sender,
             builder.on_state_change,
             client_id.as_str(),
+            reconnect_signal.clone(),
         )
         .await?;
 
@@ -167,11 +174,13 @@ impl ConvexClient {
             watch_sender,
             base_client,
             protocol,
+            reconnect_signal.clone(),
         ));
         let client = ConvexClient {
             listen_handle: Some(Arc::new(listen_handle)),
             request_sender,
             watch_receiver,
+            reconnect_signal,
         };
         Ok(client)
     }
@@ -427,6 +436,47 @@ impl ConvexClient {
             .send(request)
             .ok()
             .context("Convex client worker stopped")
+    }
+
+    /// Reconnect now if the client is waiting to reconnect, and check the
+    /// connection if it looks connected.
+    ///
+    /// After the connection fails, the client waits before each attempt to
+    /// reconnect, with a backoff that grows to 15 seconds in each of its two
+    /// workers (one after the other, so up to about 30 seconds). Call this on
+    /// discrete events when you know the network is likely back, for example
+    /// when a mobile app returns to the foreground, the device's network
+    /// changes, or the user asks to retry: the waits end at once and the
+    /// backoffs start over. Never call this on a timer or in a loop: each call
+    /// ends both workers' backoffs, which removes the backoff that protects
+    /// the server when it is down.
+    ///
+    /// A connection attempt in progress (one that may be stuck on a network
+    /// that has gone away) is abandoned and retried at once, but not before it
+    /// is 2 seconds old: lifecycle and network events come in bursts, and an
+    /// attempt started moments ago was most likely started by the same burst.
+    /// Consecutive abandons without a connection double that threshold up to a
+    /// 16-second cap, resetting to 2 seconds once connected.
+    ///
+    /// After a sleep or a network change the connection can also be dead
+    /// while it still looks open, and the client would notice only after 30
+    /// seconds without a message from the server. So while connected, this
+    /// sends a ping and replaces the connection if nothing arrives within 4
+    /// seconds. A connection that answers is kept, and the call has no
+    /// effect on a later reconnect: that one backs off as usual.
+    ///
+    /// ```no_run
+    /// # use convex::ConvexClient;
+    /// # #[tokio::main]
+    /// # async fn main() -> anyhow::Result<()> {
+    /// let client = ConvexClient::new("https://cool-music-123.convex.cloud").await?;
+    /// // The app came back to the foreground.
+    /// client.reconnect_now();
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn reconnect_now(&self) {
+        self.reconnect_signal.request();
     }
 
     /// Set auth for use when calling Convex functions.

@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -50,6 +53,7 @@ use super::WebSocketState;
 use crate::sync::{
     ProtocolResponse,
     ReconnectRequest,
+    ReconnectSignal,
     ServerMessage,
     SyncProtocol,
 };
@@ -77,6 +81,12 @@ struct WebSocketWorker {
     connection_count: u32,
     backoff: Backoff,
     session_id: SessionId,
+    reconnect_signal: Arc<ReconnectSignal>,
+    /// Whether the current attempt connected (see the backoff in `run`).
+    connected: bool,
+    /// Connection attempts abandoned since the last connection (see
+    /// `YOUNG_ATTEMPT`).
+    abandoned_in_a_row: u32,
 }
 
 pub struct WebSocketManager {
@@ -96,6 +106,7 @@ impl SyncProtocol for WebSocketManager {
         on_response: mpsc::UnboundedSender<ProtocolResponse>,
         on_state_change: Option<mpsc::Sender<WebSocketState>>,
         client_id: &str,
+        reconnect_signal: Arc<ReconnectSignal>,
     ) -> anyhow::Result<Self> {
         let (internal_sender, internal_receiver) = mpsc::unbounded_channel();
         let worker_handle = tokio::spawn(WebSocketWorker::run(
@@ -104,6 +115,7 @@ impl SyncProtocol for WebSocketManager {
             on_state_change,
             internal_receiver,
             client_id.to_string(),
+            reconnect_signal,
         ));
 
         Ok(WebSocketManager {
@@ -130,8 +142,31 @@ impl SyncProtocol for WebSocketManager {
 impl WebSocketWorker {
     /// How often heartbeat pings are sent.
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+    /// How long a connection may take to answer the ping sent when a
+    /// reconnect is requested while connected, before it is replaced. A live
+    /// connection answers within a round trip; 4 seconds allows a slow mobile
+    /// round trip (about 1 s) plus two lost packets (TCP's first
+    /// retransmissions come after about 1 s and 2 s more). A live connection
+    /// that is replaced anyway costs one reconnect.
+    const LIVENESS_DEADLINE: Duration = Duration::from_secs(4);
+    /// The most doublings of `YOUNG_ATTEMPT`.
+    const MAX_ABANDON_DOUBLINGS: u32 = 3;
     /// How long before lack of server response causes a timeout.
     const SERVER_INACTIVITY_THRESHOLD: Duration = Duration::from_secs(30);
+    /// A reconnect requested during a connection attempt abandons it, but not
+    /// before it is this old. A request usually comes from an event (the app
+    /// resumed, the network changed), and such events come in bursts: an
+    /// attempt started moments ago was most likely started by the same burst,
+    /// and a new one would be no better. A whole connection (DNS, TCP, TLS,
+    /// the WebSocket upgrade) is about four round trips, up to 1 to 2 seconds
+    /// on a slow mobile link. An attempt that hangs is still replaced once a
+    /// request comes, no sooner than this long after it started.
+    ///
+    /// Each attempt abandoned without a connection in between doubles the age
+    /// needed (2, 4, 8, then a 16-second cap, resetting to 2 seconds once
+    /// connected), giving later attempts more time when requests keep arriving
+    /// on a slow link.
+    const YOUNG_ATTEMPT: Duration = Duration::from_secs(2);
 
     async fn run(
         ws_url: Url,
@@ -139,6 +174,7 @@ impl WebSocketWorker {
         on_state_change: Option<mpsc::Sender<WebSocketState>>,
         internal_receiver: mpsc::UnboundedReceiver<WebSocketRequest>,
         client_id: String,
+        reconnect_signal: Arc<ReconnectSignal>,
     ) {
         let ping_ticker = tokio::time::interval(Self::HEARTBEAT_INTERVAL);
         let backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
@@ -154,6 +190,9 @@ impl WebSocketWorker {
             // N.B.: session ID is shared across reconnects, which lets the server identify retried
             // mutations and deduplicate them
             session_id: SessionId::new(Uuid::new_v4()),
+            reconnect_signal,
+            connected: false,
+            abandoned_in_a_row: 0,
         };
 
         let mut last_close_reason = "InitialConnect".to_string();
@@ -162,9 +201,19 @@ impl WebSocketWorker {
             let _ = state_change_sender.try_send(WebSocketState::Connecting);
         }
         loop {
+            let attempt_mark = worker.reconnect_signal.mark();
             let exit_result = worker
                 .work(last_close_reason, max_observed_timestamp, &client_id)
                 .await;
+            // A reconnect requested from here on skips the backoff below, and
+            // so does one requested during a connection attempt that failed.
+            // One requested while connected does not: it says nothing about a
+            // failure that came later.
+            let backoff_mark = if worker.connected {
+                worker.reconnect_signal.mark()
+            } else {
+                attempt_mark
+            };
 
             if let Some(state_change_sender) = &worker.on_state_change {
                 let _ = state_change_sender.try_send(WebSocketState::Connecting);
@@ -215,7 +264,14 @@ impl WebSocketWorker {
             tracing::debug!(
                 "Base client acknowledged reconnect. Sleeping {delay:?} and reconnecting"
             );
-            tokio::time::sleep(delay).await;
+            if worker
+                .reconnect_signal
+                .sleep_since(backoff_mark, delay)
+                .await
+            {
+                tracing::debug!("Reconnect requested: skipping the rest of the backoff");
+                worker.backoff.reset();
+            }
             tracing::debug!("Reconnecting");
         }
     }
@@ -232,21 +288,58 @@ impl WebSocketWorker {
             "reconnect"
         };
         tracing::debug!("trying to {verb} to {}", self.ws_url);
-        let mut internal = WebSocketInternal::new(
-            self.ws_url.clone(),
-            self.session_id,
-            self.connection_count,
-            last_close_reason,
-            max_seen_transition,
-            client_id,
-        )
-        .await?;
+        self.connected = false;
+        // A reconnect request abandons a connection attempt in progress (one
+        // stuck on a network that has since changed) once it is
+        // `YOUNG_ATTEMPT` old (longer after attempts abandoned in a row); it
+        // is then retried without a backoff in either worker (see
+        // `ReconnectSignal::backoff_mark`).
+        let signal = self.reconnect_signal.clone();
+        let attempt_mark = signal.mark();
+        signal.attempt_started(attempt_mark);
+        let started = Instant::now();
+        let young = Self::YOUNG_ATTEMPT
+            * 2u32.pow(self.abandoned_in_a_row.min(Self::MAX_ABANDON_DOUBLINGS));
+        let abandon = async {
+            signal.wait_since(attempt_mark).await;
+            tokio::time::sleep_until(started + young).await;
+        };
+        let mut internal = tokio::select! {
+            internal = WebSocketInternal::new(
+                self.ws_url.clone(),
+                self.session_id,
+                self.connection_count,
+                last_close_reason,
+                max_seen_transition,
+                client_id,
+            ) => internal?,
+            _ = abandon => {
+                self.abandoned_in_a_row += 1;
+                anyhow::bail!("ReconnectRequested");
+            },
+        };
         tracing::debug!("completed websocket {verb} to {}", self.ws_url);
+        let mut check_mark = signal.mark();
+        self.connected = true;
+        self.abandoned_in_a_row = 0;
+        signal.connected();
         if let Some(state_change_sender) = &self.on_state_change {
             let _ = state_change_sender.try_send(WebSocketState::Connected);
         }
 
+        // A reconnect requested while connected checks the connection: after
+        // a device sleeps or its network changes, the socket can be dead
+        // while it still looks open. A ping is sent, and the connection is
+        // replaced unless something arrives within `LIVENESS_DEADLINE`.
+        let reconnect_signal = self.reconnect_signal.clone();
+        let mut check_deadline: Option<Instant> = None;
         loop {
+            let check_expired = async move {
+                match check_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => futures::future::pending().await,
+                }
+            };
             select_biased! {
                 _ = self.ping_ticker.tick().fuse() => {
                     let now = Instant::now();
@@ -256,6 +349,9 @@ impl WebSocketWorker {
                 },
                 server_msg = internal.ws_stream.select_next_some() => {
                     internal.last_server_response = Instant::now();
+                    if check_deadline.take().is_some() {
+                        tracing::debug!("The connection is alive");
+                    }
 
                     match server_msg.context("WebsocketConnectionError")? {
                         Message::Close(close_frame) => {
@@ -300,7 +396,24 @@ impl WebSocketWorker {
                         },
                         WebSocketRequest::Reconnect(reason) => return Ok(reason),
                     };
-                }
+                },
+                _ = check_expired.fuse() => {
+                    anyhow::bail!("NoAnswerToLivenessCheck");
+                },
+                _ = reconnect_signal.wait_since(check_mark).fuse() => {
+                    check_mark = reconnect_signal.mark();
+                    if check_deadline.is_none() {
+                        tracing::debug!("Reconnect requested while connected: checking the connection");
+                        let deadline = Instant::now() + Self::LIVENESS_DEADLINE;
+                        tokio::time::timeout_at(
+                            deadline,
+                            internal.send_worker(Message::Ping(Default::default())),
+                        )
+                        .await
+                        .context("NoAnswerToLivenessCheck")??;
+                        check_deadline = Some(deadline);
+                    }
+                },
             };
         }
     }
