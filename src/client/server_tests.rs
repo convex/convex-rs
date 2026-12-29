@@ -194,6 +194,73 @@ fn ts(n: u64) -> anyhow::Result<Timestamp> {
     Timestamp::try_from(n)
 }
 
+/// Connects a client whose token has expired, so it refreshes the token right
+/// away. The refresh returns "fresh" once the returned `Notify` is notified.
+async fn connect_during_token_refresh(
+    server: &FakeServer,
+) -> anyhow::Result<(ConvexClient, FakeConnection, Arc<Notify>)> {
+    let claims = base64::encode_config(r#"{"iat":0,"exp":60}"#, base64::URL_SAFE_NO_PAD);
+    let expired = format!("header.{claims}.signature");
+    let started = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let (callback_started, callback_finish) = (started.clone(), finish.clone());
+    let mut client = ConvexClient::new(&server.url()?).await?;
+    client
+        .set_auth_callback(Some(Box::new(move |force_refresh| {
+            let expired = expired.clone();
+            let (started, finish) = (callback_started.clone(), callback_finish.clone());
+            Box::pin(async move {
+                if !force_refresh {
+                    return Ok(AuthenticationToken::User(expired));
+                }
+                started.notify_one();
+                finish.notified().await;
+                Ok(AuthenticationToken::User("fresh".into()))
+            })
+        })))
+        .await;
+    let mut connection = server.accept().await?;
+    connection.receive_authenticate().await?;
+    tokio::time::timeout(TIMEOUT, started.notified()).await?;
+    Ok((client, connection, finish))
+}
+
+#[tokio::test]
+async fn test_mutation_is_sent_during_a_token_refresh() -> anyhow::Result<()> {
+    let server = FakeServer::start().await?;
+    let (mut client, mut connection, finish_refresh) =
+        connect_during_token_refresh(&server).await?;
+
+    let mut mutation = pin!(client.mutation("messages:send", btreemap! {}));
+    assert!(mutation.as_mut().now_or_never().is_none());
+    connection.receive_mutation().await?;
+
+    finish_refresh.notify_one();
+    assert_eq!(
+        connection.receive_authenticate().await?,
+        AuthenticationToken::User("fresh".into())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_token_refresh_doesnt_undo_a_sign_out() -> anyhow::Result<()> {
+    let server = FakeServer::start().await?;
+    let (mut client, mut connection, finish_refresh) =
+        connect_during_token_refresh(&server).await?;
+
+    client.set_auth(None).await;
+    assert_eq!(
+        connection.receive_authenticate().await?,
+        AuthenticationToken::None
+    );
+
+    finish_refresh.notify_one();
+    let next_message = tokio::time::timeout(Duration::from_secs(1), connection.receive()).await;
+    assert!(next_message.is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_auth_callback_waiting_on_the_connection_doesnt_deadlock() -> anyhow::Result<()> {
     let server = FakeServer::start().await?;

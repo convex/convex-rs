@@ -467,7 +467,8 @@ impl ConvexClient {
     /// allowing dynamic token refresh.
     ///
     /// If the token is a JWT with `iat` and `exp` claims, the callback is also
-    /// invoked (with `force_refresh=true`) 10 seconds before it expires.
+    /// invoked (with `force_refresh=true`) 10 seconds before it expires. Other
+    /// requests are still sent while it runs.
     ///
     /// Pass `None` to clear the callback and log out.
     pub async fn set_auth_callback(&mut self, fetcher: Option<AuthTokenFetcher>) {

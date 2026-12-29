@@ -61,7 +61,8 @@ async fn test_refresh_auth_authenticates_with_the_fresh_token() {
     let mut result = client.mutation("messages:send".parse().unwrap(), btreemap! {});
     drain(&mut client);
 
-    client.refresh_auth().await;
+    let token = client.start_auth_refresh().unwrap().await;
+    client.finish_auth_refresh(token);
     assert!(matches!(
         drain(&mut client).as_slice(),
         [ClientMessage::Authenticate { token: AuthenticationToken::User(token), .. }]
@@ -69,7 +70,8 @@ async fn test_refresh_auth_authenticates_with_the_fresh_token() {
     ));
     assert!(client.auth_refresh_at().unwrap() > Instant::now() + Duration::from_secs(3500));
 
-    client.refresh_auth().await;
+    let token = client.start_auth_refresh().unwrap().await;
+    client.finish_auth_refresh(token);
     assert!(drain(&mut client).is_empty());
 
     // Refreshing the token must not fail an in-flight mutation as an auth change.

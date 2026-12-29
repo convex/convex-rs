@@ -35,6 +35,7 @@ use convex_sync_types::{
     Timestamp,
     UdfPath,
 };
+use futures::future::BoxFuture;
 use serde_json::json;
 use tokio::sync::oneshot;
 
@@ -748,20 +749,33 @@ impl BaseConvexClient {
         }
     }
 
-    /// When [`BaseConvexClient::refresh_auth`] should be called, shortly
+    /// When [`BaseConvexClient::start_auth_refresh`] should be called, shortly
     /// before the current JWT expires.
     pub fn auth_refresh_at(&self) -> Option<Instant> {
         self.state.token_refresh_at
     }
 
-    /// Fetch a fresh token with `force_refresh=true` and authenticate with it
-    /// if it changed.
-    pub async fn refresh_auth(&mut self) {
+    /// Call the auth fetcher with `force_refresh=true`. The returned future
+    /// doesn't borrow the client, so requests can be made while it runs.
+    ///
+    /// Pass its output to [`BaseConvexClient::finish_auth_refresh`], unless
+    /// [`BaseConvexClient::set_auth_fetcher`] or
+    /// [`BaseConvexClient::resend_ongoing_queries_mutations`] was called since,
+    /// which makes the output stale.
+    pub fn start_auth_refresh(
+        &mut self,
+    ) -> Option<BoxFuture<'static, anyhow::Result<AuthenticationToken>>> {
         self.state.token_refresh_at = None;
-        let Some(fetcher) = &self.state.auth_fetcher else {
-            return;
-        };
-        match fetcher(true).await {
+        self.state
+            .auth_fetcher
+            .as_ref()
+            .map(|fetcher| fetcher(true))
+    }
+
+    /// Authenticate with the token from
+    /// [`BaseConvexClient::start_auth_refresh`] if it changed.
+    pub fn finish_auth_refresh(&mut self, result: anyhow::Result<AuthenticationToken>) {
+        match result {
             Ok(token) if token != self.state.token => {
                 let message = self.state.authenticate(token, None);
                 self.outgoing_message_queue.push_back(message);
