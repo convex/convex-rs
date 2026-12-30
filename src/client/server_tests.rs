@@ -260,7 +260,10 @@ async fn test_token_refresh_doesnt_undo_a_sign_out() -> anyhow::Result<()> {
         AuthenticationToken::None
     );
 
-    assert!(finish_refresh.is_closed());
+    // Let the callback finish rotating its credentials after sign-out.
+    finish_refresh.send(()).unwrap();
+    let next_message = tokio::time::timeout(Duration::from_secs(1), connection.receive()).await;
+    assert!(next_message.is_err());
     Ok(())
 }
 

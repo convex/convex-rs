@@ -10,8 +10,7 @@ use std::{
         BTreeSet,
         VecDeque,
     },
-    future::Future,
-    pin::Pin,
+    sync::Arc,
     time::{
         Duration,
         Instant,
@@ -78,14 +77,13 @@ use self::request_manager::RequestType;
 #[cfg(test)]
 mod tests;
 
+type FetchToken =
+    dyn Fn(bool) -> BoxFuture<'static, anyhow::Result<AuthenticationToken>> + Send + Sync;
+
 /// A callback that fetches an auth token. The `bool` parameter indicates
 /// whether a forced refresh is requested (e.g. on websocket reconnect, or
 /// shortly before the current token expires).
-pub type AuthTokenFetcher = Box<
-    dyn Fn(bool) -> Pin<Box<dyn Future<Output = anyhow::Result<AuthenticationToken>> + Send>>
-        + Send
-        + Sync,
->;
+pub type AuthTokenFetcher = Box<FetchToken>;
 
 /// Matches the JS client's default `refreshTokenLeewaySeconds`.
 const TOKEN_REFRESH_LEEWAY_SECS: u64 = 10;
@@ -161,7 +159,7 @@ struct LocalSyncState {
     query_id_to_token: BTreeMap<QueryId, QueryToken>,
     latest_results: QueryResults,
     identity_version: IdentityVersion,
-    auth_fetcher: Option<AuthTokenFetcher>,
+    auth_fetcher: Option<Arc<FetchToken>>,
     /// The token the client last authenticated with.
     token: AuthenticationToken,
     token_refresh_at: Option<Instant>,
@@ -738,7 +736,7 @@ impl BaseConvexClient {
                 self.auth_changed_at = self.next_request_id;
                 let message = self.state.authenticate(token, Some(SystemTime::now()));
                 self.outgoing_message_queue.push_back(message);
-                self.state.auth_fetcher = Some(fetcher);
+                self.state.auth_fetcher = Some(fetcher.into());
             },
             None => {
                 self.auth_changed_at = self.next_request_id;
@@ -766,10 +764,8 @@ impl BaseConvexClient {
         &mut self,
     ) -> Option<BoxFuture<'static, anyhow::Result<AuthenticationToken>>> {
         self.state.token_refresh_at = None;
-        self.state
-            .auth_fetcher
-            .as_ref()
-            .map(|fetcher| fetcher(true))
+        let fetcher = self.state.auth_fetcher.clone()?;
+        Some(Box::pin(async move { fetcher(true).await }))
     }
 
     /// Authenticate with the token from

@@ -471,7 +471,8 @@ impl ConvexClient {
     /// For JWTs with `iat` and `exp` claims and a lifetime over 10 seconds, the
     /// client also calls the callback with `force_refresh=true` 10 seconds
     /// before expiry. The client keeps handling requests during this refresh
-    /// and cancels it if auth changes or the connection fails.
+    /// and ignores its result if auth changes or the connection fails. The
+    /// callback may still be running when a reconnect calls it again.
     ///
     /// Pass `None` to clear the callback and log out.
     pub async fn set_auth_callback(&mut self, fetcher: Option<AuthTokenFetcher>) {

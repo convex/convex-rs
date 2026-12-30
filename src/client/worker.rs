@@ -16,14 +16,16 @@ use convex_sync_types::{
     UdfPath,
 };
 use futures::{
-    future::BoxFuture,
     stream::Peekable,
     StreamExt,
 };
-use tokio::sync::{
-    broadcast,
-    mpsc,
-    oneshot,
+use tokio::{
+    sync::{
+        broadcast,
+        mpsc,
+        oneshot,
+    },
+    task::JoinHandle,
 };
 use tokio_stream::wrappers::{
     BroadcastStream,
@@ -98,7 +100,10 @@ pub struct UnsubscribeRequest {
 
 type ClientRequestReceiver = Peekable<UnboundedReceiverStream<ClientRequest>>;
 
-type AuthRefresh = BoxFuture<'static, anyhow::Result<AuthenticationToken>>;
+/// Runs in its own task, so a slow auth callback doesn't hold up the worker.
+/// Dropping the handle ignores the token but lets the callback finish, since
+/// cancelling it could lose a rotated refresh token.
+type AuthRefresh = JoinHandle<anyhow::Result<AuthenticationToken>>;
 
 pub async fn worker<T: SyncProtocol>(
     mut protocol_response_receiver: mpsc::UnboundedReceiver<ProtocolResponse>,
@@ -111,7 +116,7 @@ pub async fn worker<T: SyncProtocol>(
         UnboundedReceiverStream::new(client_request_receiver).peekable();
     let mut backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
     loop {
-        // A reconnect fetches its own token. Cancel any pending refresh first.
+        // A reconnect fetches its own token, so it drops this.
         let mut auth_refresh = None;
         let e = loop {
             match _worker_once(
@@ -128,7 +133,6 @@ pub async fn worker<T: SyncProtocol>(
                 Err(e) => break e,
             }
         };
-        drop(auth_refresh);
 
         let delay = backoff.fail(&mut rand::rng());
         tracing::error!(
@@ -204,7 +208,7 @@ async fn _worker_once<T: SyncProtocol>(
             handle_protocol_response(base_client, watch_sender, protocol_response)?;
         }
         _ = sleep_until(base_client.auth_refresh_at()) => {
-            *auth_refresh = base_client.start_auth_refresh();
+            *auth_refresh = base_client.start_auth_refresh().map(tokio::spawn);
         }
         token = refreshed_token(auth_refresh) => {
             *auth_refresh = None;
@@ -310,7 +314,7 @@ async fn refreshed_token(
     auth_refresh: &mut Option<AuthRefresh>,
 ) -> anyhow::Result<AuthenticationToken> {
     match auth_refresh {
-        Some(auth_refresh) => auth_refresh.await,
+        Some(auth_refresh) => auth_refresh.await?,
         None => std::future::pending().await,
     }
 }
