@@ -30,6 +30,9 @@ fn test_token_refresh_delay() {
         Some(Duration::from_secs(8990))
     );
     assert_eq!(delay(1_000_000, 1_000_005, now), None);
+    let mut state = LocalSyncState::default();
+    state.set_token(AuthenticationToken::User(jwt(0, u64::MAX)), now);
+    assert_eq!(state.token_refresh_at, None);
     assert_eq!(
         token_refresh_delay(&AuthenticationToken::User("opaque".into()), now),
         None

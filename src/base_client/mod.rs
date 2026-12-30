@@ -284,7 +284,7 @@ impl LocalSyncState {
 
     fn set_token(&mut self, token: AuthenticationToken, now: Option<SystemTime>) {
         self.token_refresh_at =
-            token_refresh_delay(&token, now).map(|delay| Instant::now() + delay);
+            token_refresh_delay(&token, now).and_then(|delay| Instant::now().checked_add(delay));
         self.token = token;
     }
 

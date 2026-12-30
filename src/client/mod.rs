@@ -57,6 +57,8 @@ use crate::{
     FunctionResult,
 };
 
+#[cfg(test)]
+mod server_tests;
 pub mod subscription;
 mod worker;
 
@@ -466,9 +468,10 @@ impl ConvexClient {
     /// again on every websocket reconnect (with `force_refresh=true`),
     /// allowing dynamic token refresh.
     ///
-    /// If the token is a JWT with `iat` and `exp` claims, the callback is also
-    /// invoked (with `force_refresh=true`) 10 seconds before it expires. Other
-    /// requests are still sent while it runs.
+    /// For JWTs with `iat` and `exp` claims and a lifetime over 10 seconds, the
+    /// client also calls the callback with `force_refresh=true` 10 seconds
+    /// before expiry. The client keeps handling requests during this refresh
+    /// and cancels it if auth changes or the connection fails.
     ///
     /// Pass `None` to clear the callback and log out.
     pub async fn set_auth_callback(&mut self, fetcher: Option<AuthTokenFetcher>) {
