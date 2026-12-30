@@ -3,11 +3,15 @@ use std::{
     convert::Infallible,
     future::Future,
     pin::Pin,
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use convex_sync_types::{
     backoff::Backoff,
+    AuthenticationToken,
     ClientMessage,
     UdfPath,
 };
@@ -15,10 +19,13 @@ use futures::{
     stream::Peekable,
     StreamExt,
 };
-use tokio::sync::{
-    broadcast,
-    mpsc,
-    oneshot,
+use tokio::{
+    sync::{
+        broadcast,
+        mpsc,
+        oneshot,
+    },
+    task::JoinHandle,
 };
 use tokio_stream::wrappers::{
     BroadcastStream,
@@ -93,6 +100,11 @@ pub struct UnsubscribeRequest {
 
 type ClientRequestReceiver = Peekable<UnboundedReceiverStream<ClientRequest>>;
 
+/// Runs in its own task, so a slow auth callback doesn't hold up the worker.
+/// Dropping the handle ignores the token but lets the callback finish, since
+/// cancelling it could lose a rotated refresh token.
+type AuthRefresh = JoinHandle<anyhow::Result<AuthenticationToken>>;
+
 pub async fn worker<T: SyncProtocol>(
     mut protocol_response_receiver: mpsc::UnboundedReceiver<ProtocolResponse>,
     client_request_receiver: mpsc::UnboundedReceiver<ClientRequest>,
@@ -104,6 +116,8 @@ pub async fn worker<T: SyncProtocol>(
         UnboundedReceiverStream::new(client_request_receiver).peekable();
     let mut backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
     loop {
+        // A reconnect fetches its own token, so it drops this.
+        let mut auth_refresh = None;
         let e = loop {
             match _worker_once(
                 &mut protocol_response_receiver,
@@ -111,6 +125,7 @@ pub async fn worker<T: SyncProtocol>(
                 &mut watch_sender,
                 &mut base_client,
                 &mut protocol_manager,
+                &mut auth_refresh,
             )
             .await
             {
@@ -175,6 +190,7 @@ async fn _worker_once<T: SyncProtocol>(
     watch_sender: &mut broadcast::Sender<QueryResults>,
     base_client: &mut BaseConvexClient,
     protocol_manager: &mut T,
+    auth_refresh: &mut Option<AuthRefresh>,
 ) -> Result<(), ReconnectProtocolReason> {
     // Flush outgoing messages, e.g. from an outer reconnect or the last
     // request.
@@ -191,7 +207,18 @@ async fn _worker_once<T: SyncProtocol>(
         Some(protocol_response) = protocol_response_receiver.recv() => {
             handle_protocol_response(base_client, watch_sender, protocol_response)?;
         }
+        _ = sleep_until(base_client.auth_refresh_at()) => {
+            *auth_refresh = base_client.start_auth_refresh().map(tokio::spawn);
+        }
+        token = refreshed_token(auth_refresh) => {
+            *auth_refresh = None;
+            base_client.finish_auth_refresh(token);
+        }
         Some(client_request) = client_request_receiver.next() => {
+            // The refresh is for the auth being replaced.
+            if matches!(client_request, ClientRequest::Authenticate(_)) {
+                *auth_refresh = None;
+            }
             handle_client_request(
                 base_client,
                 watch_sender,
@@ -273,6 +300,22 @@ async fn handle_client_request(
 fn publish(results: Option<QueryResults>, watch_sender: &mut broadcast::Sender<QueryResults>) {
     if let Some(results) = results {
         let _ = watch_sender.send(results);
+    }
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn refreshed_token(
+    auth_refresh: &mut Option<AuthRefresh>,
+) -> anyhow::Result<AuthenticationToken> {
+    match auth_refresh {
+        Some(auth_refresh) => auth_refresh.await?,
+        None => std::future::pending().await,
     }
 }
 

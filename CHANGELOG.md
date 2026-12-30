@@ -1,5 +1,9 @@
 # Unreleased
 
+- For JWTs with `iat` and `exp` claims and a lifetime over 10 seconds, the
+  client calls the `set_auth_callback` handler with `force_refresh=true`
+  10 seconds before expiry. `BaseConvexClient` users call `start_auth_refresh` at
+  `auth_refresh_at`, and pass the token it fetches to `finish_auth_refresh`.
 - Optimistic updates: `ConvexClient::mutation_with_optimistic_update` applies
   local changes to query results while a mutation is in flight and rolls them
   back once the server's results reflect the mutation, or when it fails. The
