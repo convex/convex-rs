@@ -40,7 +40,7 @@ url = { version = "2.5.4" }
 uuid = { features = [ "serde", "v4" ], version = "1.6" }
 
 [dev-dependencies]
-colored = { version = "3" }
+colored = { package = "tinto", version = "0.1" }
 convex_sync_types = { path = "./sync_types", version = "=0.11.1", features = [ "testing" ] }
 dotenvy = { version = "0.15.7" }
 maplit = { version = "1" }
