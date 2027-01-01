@@ -3,6 +3,7 @@ use std::{
     convert::Infallible,
     future::Future,
     pin::Pin,
+    sync::Arc,
     time::Duration,
 };
 
@@ -41,6 +42,7 @@ use crate::{
         ProtocolResponse,
         ReconnectProtocolReason,
         ReconnectRequest,
+        ReconnectSignal,
         SyncProtocol,
     },
     value::Value,
@@ -99,6 +101,7 @@ pub async fn worker<T: SyncProtocol>(
     mut watch_sender: broadcast::Sender<QueryResults>,
     mut base_client: BaseConvexClient,
     mut protocol_manager: T,
+    reconnect_signal: Arc<ReconnectSignal>,
 ) -> Infallible {
     let mut client_request_receiver =
         UnboundedReceiverStream::new(client_request_receiver).peekable();
@@ -119,19 +122,28 @@ pub async fn worker<T: SyncProtocol>(
             }
         };
 
+        // A reconnect requested from here on skips the backoff below, and so
+        // does one requested during a connection attempt that failed (which
+        // the request may have abandoned); one requested while the
+        // connection was up does not.
+        let mark = reconnect_signal.backoff_mark();
         let delay = backoff.fail(&mut rand::rng());
         tracing::error!(
             "Convex Client Worker failed: {e:?}. Backing off for {delay:?} and retrying."
         );
         // Keep answering requests during the backoff. Their messages are sent
         // after the reconnect.
-        answer_requests_until(
-            tokio::time::sleep(delay),
+        if answer_requests_until(
+            reconnect_signal.sleep_since(mark, delay),
             &mut client_request_receiver,
             &mut base_client,
             &mut watch_sender,
         )
-        .await;
+        .await
+        {
+            tracing::debug!("Reconnect requested: skipping the rest of the backoff");
+            backoff.reset();
+        }
 
         // Requests are answered between here and
         // `resend_ongoing_queries_mutations` below, and their

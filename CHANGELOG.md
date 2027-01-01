@@ -25,6 +25,9 @@
   still block until the server returns their result. `set_auth` and
   `set_auth_callback` still take effect only once the client has reconnected,
   and requests made after them wait until then.
+- `ConvexClient::reconnect_now()` ends any reconnect backoff in progress,
+  abandons a stalled connection attempt once it is old enough, and pings an open
+  connection to replace it if it does not answer within 4 seconds.
 
 # 0.11.1
 
